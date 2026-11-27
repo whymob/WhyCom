@@ -3,6 +3,7 @@ import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Download, Eye, Plus } from
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
+import { ClarificationBadge, ClarificationField, CommercialNotesPanel } from "@/components/CommercialNotes";
 import PageHeader from "@/components/PageHeader";
 import { api, formatApiErrorDetail } from "@/lib/api";
 import { dateShort, eur, OPP_STATUS } from "@/lib/fmt";
@@ -40,7 +41,7 @@ function defaultForm() {
     next_follow_up_type: "follow_up",
     priority: "media",
     competitor: "",
-    notes: "",
+    notes: "", clarification_requested: false,
     status: "aberta",
   };
 }
@@ -177,7 +178,7 @@ export default function Opportunities() {
       next_follow_up_type: opportunity.next_follow_up_type || "follow_up",
       priority: opportunity.priority,
       competitor: opportunity.competitor || "",
-      notes: opportunity.notes || "",
+      notes: opportunity.notes || "", clarification_requested: Boolean(opportunity.clarification_requested),
       status: opportunity.status,
     });
     setOpen(true);
@@ -429,8 +430,9 @@ export default function Opportunities() {
           {visibleOpps.map((opportunity) => (
             <div key={opportunity.id} className="wc-table-row grid grid-cols-12 items-center border-b px-4 py-3 text-sm" data-testid={`opp-row-${opportunity.id}`}>
               <div className="col-span-3 font-medium">{clientName(opportunity.client_id)}</div>
-              <div className="col-span-3 truncate text-neutral-700">
-                {opportunity.description}
+              <div className="col-span-3 text-neutral-700">
+                <div className="truncate">{opportunity.description}</div>
+                <ClarificationBadge value={opportunity.clarification_requested} />
               </div>
               <div className="col-span-2 pr-4 text-right font-mono">
                 {eur(opportunity.estimated_value)}
@@ -546,7 +548,7 @@ export default function Opportunities() {
                   <div className="mt-1 min-h-10 whitespace-pre-wrap border border-neutral-200 bg-neutral-50 px-3 py-2 text-sm">{viewing.notes || "-"}</div>
                 </div>
               </div>
-              <div className="border-t border-neutral-200 pt-3"><Label>Histórico de follow-ups</Label>{(viewing.follow_up_history || []).length === 0 ? <div className="mt-1 text-sm text-neutral-500">Sem ações concluídas ou reagendadas.</div> : <div className="mt-2 divide-y divide-neutral-100">{[...(viewing.follow_up_history || [])].reverse().map((entry) => <div key={entry.id} className="py-2 text-xs"><div className="font-medium">{entry.action === "completed" ? "Concluído" : "Reagendado"}{entry.type === "entrega" ? " · Entrega" : " · Follow-up"}</div><div className="mt-1 text-neutral-500">{dateShort(entry.due_date)}{entry.next_due_date ? ` → ${dateShort(entry.next_due_date)}` : ""} · {entry.performed_by || "Utilizador"}</div>{entry.note && <div className="mt-1">{entry.note}</div>}</div>)}</div>}</div>
+              <CommercialNotesPanel kind="opportunity" recordId={viewing.id} showClarification onChanged={(changes) => { if (changes) setViewing((current) => ({ ...current, ...changes })); load(pagination.page); }} />
               <OpportunityAttachments opportunity={viewing} onUpdated={syncOpportunity} readOnly />
               {viewing.converted_proposal_id && (
                 <div className="flex flex-wrap gap-3 border-t border-neutral-200 pt-3 text-xs">
@@ -688,6 +690,7 @@ export default function Opportunities() {
               </Select>
             </div>
             <div className="col-span-2">
+              <ClarificationField value={form.clarification_requested} onChange={(value) => setForm({ ...form, clarification_requested: value })} />
               <Label>Notas</Label>
               <Textarea rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="rounded-none" />
             </div>

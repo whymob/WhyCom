@@ -4,6 +4,7 @@ import { ArrowRight, CalendarClock, ChevronDown, ChevronUp, RefreshCw } from "lu
 import { toast } from "sonner";
 import { api, formatApiErrorDetail } from "@/lib/api";
 import { dateShort, eur, LEAD_STATUS, OPP_STATUS, ORDER_STATUS, PROP_STATUS } from "@/lib/fmt";
+import { ClarificationBadge } from "@/components/CommercialNotes";
 import PageHeader from "@/components/PageHeader";
 import { useAuth } from "@/context/AuthContext";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -258,7 +259,7 @@ export default function Workboard() {
                       const itemCanDrag = canDrag(item, process.key);
                       const dragTitle = itemCanAdvance ? "Arraste para o processo seguinte" : process.key === "proposals" && itemCanDrag ? "Arraste entre estados; ao retroceder será pedida justificação" : itemCanDrag ? "Arraste para alterar o estado" : NEXT_PROCESS[process.key] ? "Altere para o estado final antes de avançar" : "Consultar registo";
                       return <button key={item.id} type="button" draggable={itemCanDrag} onDragStart={() => itemCanDrag && setDragged({ item, processKey: process.key })} onDragEnd={() => setDragged(null)} onClick={() => setSelected(item)} className={`block w-full rounded-lg border bg-white p-3 text-left shadow-sm transition-colors hover:border-[#14E0E0] hover:bg-[#ECFEFF] ${dragged?.item.id === item.id ? "opacity-40" : "border-[var(--wc-border)]"} ${itemCanDrag ? "cursor-grab" : "cursor-pointer"}`} title={dragTitle}>
-                        <div className="text-[10px] uppercase tracking-widest text-neutral-500">{statusLabel(item)}</div><div className="mt-1 line-clamp-2 text-sm font-medium">{item.title}</div><div className="mt-2 truncate text-xs text-neutral-600">{item.client}</div>{item.due_date && <div className="mt-3 flex items-center gap-1 text-[11px] text-neutral-500"><CalendarClock size={12} /> {dateShort(item.due_date)}</div>}<div className="mt-3 flex items-center justify-between font-mono text-xs"><span>{eur(item.value)}</span>{itemCanDrag && <ArrowRight size={13} className="text-[#002FA7]" />}</div>
+                        <div className="text-[10px] uppercase tracking-widest text-neutral-500">{statusLabel(item)}</div><div className="mt-1 line-clamp-2 text-sm font-medium">{item.title}</div><ClarificationBadge value={item.clarification_requested} /><div className="mt-2 truncate text-xs text-neutral-600">{item.client}</div>{item.due_date && <div className="mt-3 flex items-center gap-1 text-[11px] text-neutral-500"><CalendarClock size={12} /> {dateShort(item.due_date)}</div>}<div className="mt-3 flex items-center justify-between font-mono text-xs"><span>{eur(item.value)}</span>{itemCanDrag && <ArrowRight size={13} className="text-[#002FA7]" />}</div>
                       </button>;
                     })}</div>
                   </div>)}

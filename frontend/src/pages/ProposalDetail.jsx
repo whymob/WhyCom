@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { api, formatApiErrorDetail } from "@/lib/api";
 import { eur, PROP_STATUS, dateShort } from "@/lib/fmt";
+import { ClarificationBadge, ClarificationField, CommercialNotesPanel } from "@/components/CommercialNotes";
 import PageHeader from "@/components/PageHeader";
 import DocumentTimeline from "@/components/DocumentTimeline";
 import { Button } from "@/components/ui/button";
@@ -221,6 +222,7 @@ export default function ProposalDetail() {
       const payload = {
         ...(isConverted ? {} : { lines: proposal.lines }),
         notes: proposal.notes,
+        clarification_requested: Boolean(proposal.clarification_requested),
         valid_until: proposal.valid_until,
         expected_close_date: proposal.expected_close_date || null,
         sent_at: proposal.sent_at || null,
@@ -417,7 +419,7 @@ export default function ProposalDetail() {
           </div>
           <div className="rounded-[14px] border border-[var(--wc-border)] bg-white p-4 shadow-sm">
             <div className="text-[10px] uppercase tracking-widest text-neutral-500">Estado</div>
-            <div className="mt-1"><Badge className="rounded-none">{PROP_STATUS[proposal.status]}</Badge></div>
+            <div className="mt-1"><Badge className="rounded-none">{PROP_STATUS[proposal.status]}</Badge><ClarificationBadge value={proposal.clarification_requested} /></div>
           </div>
           <div className="rounded-[14px] border border-[var(--wc-border)] bg-white p-4 shadow-sm">
             <div className="text-[10px] uppercase tracking-widest text-neutral-500">Total (s/ IVA)</div>
@@ -500,6 +502,7 @@ export default function ProposalDetail() {
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
           <div className="border border-neutral-200 p-4">
+            <ClarificationField value={proposal.clarification_requested} onChange={(value) => setProposal({ ...proposal, clarification_requested: value })} />
             <Label className="text-[10px] uppercase tracking-widest text-neutral-500">Notas internas</Label>
             <Textarea rows={3} value={proposal.notes || ""} onChange={(e) => setProposal({ ...proposal, notes: e.target.value })} className="rounded-none mt-2" data-testid="prop-notes" />
           </div>
@@ -523,10 +526,7 @@ export default function ProposalDetail() {
           <div className="col-span-2 border border-neutral-200 p-4"><Label className="text-[10px] uppercase tracking-widest text-neutral-500">Enviada para</Label><Input value={proposal.sent_to || ""} onChange={(e) => setProposal({ ...proposal, sent_to: e.target.value })} placeholder="Nome ou endereço de email do destinatário" className="mt-2 rounded-none" /></div>
         </div>
 
-        <div className="border border-neutral-200 p-4">
-          <div className="text-[11px] uppercase tracking-[0.2em] text-neutral-500">Histórico de follow-ups</div>
-          {(proposal.follow_up_history || []).length === 0 ? <div className="mt-3 text-sm text-neutral-500">Sem ações concluídas ou reagendadas.</div> : <div className="mt-3 divide-y divide-neutral-100">{[...(proposal.follow_up_history || [])].reverse().map((entry) => <div key={entry.id} className="py-2 text-sm"><div className="font-medium">{entry.action === "completed" ? "Concluído" : "Reagendado"}{entry.type === "entrega" ? " · Entrega" : " · Follow-up"}</div><div className="mt-1 text-xs text-neutral-500">{dateShort(entry.due_date)}{entry.next_due_date ? ` → ${dateShort(entry.next_due_date)}` : ""} · {entry.performed_by || "Utilizador"}</div>{entry.note && <div className="mt-1 text-xs text-neutral-700">{entry.note}</div>}</div>)}</div>}
-        </div>
+        <CommercialNotesPanel kind="proposal" recordId={id} revision={proposal.updated_at} />
 
         <div className="border border-neutral-200 p-4">
           <div className="text-[11px] uppercase tracking-[0.2em] text-neutral-500 mb-3">Ficheiro da proposta</div>

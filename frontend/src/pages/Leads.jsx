@@ -3,6 +3,7 @@ import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Download, Plus } from "luc
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
+import { ClarificationBadge, CommercialNotesPanel, LeadActivityFields } from "@/components/CommercialNotes";
 import PageHeader from "@/components/PageHeader";
 import { api, formatApiErrorDetail } from "@/lib/api";
 import { eur, LEAD_STATUS } from "@/lib/fmt";
@@ -27,7 +28,7 @@ const STATUS_STYLE = {
 };
 
 function defaultForm() {
-  return { client_id: "", client_name_raw: "", description: "", estimated_value: 0, status: "nova" };
+  return { notes: "", clarification_requested: false, next_follow_up_date: null, next_follow_up_type: "follow_up", client_id: "", client_name_raw: "", description: "", estimated_value: 0, status: "nova" };
 }
 
 function SortButton({ label, sortKey, sort, onClick, align = "left" }) {
@@ -97,6 +98,7 @@ export default function Leads() {
   const openEdit = (lead) => {
     setEditing(lead);
     setForm({
+      notes: lead.notes || "", clarification_requested: Boolean(lead.clarification_requested), next_follow_up_date: lead.next_follow_up_date || null, next_follow_up_type: lead.next_follow_up_type || "follow_up",
       client_id: lead.client_id || "",
       client_name_raw: lead.client_name_raw || "",
       description: lead.description,
@@ -289,7 +291,7 @@ export default function Leads() {
           {visibleLeads.map((lead) => (
             <div key={lead.id} className="wc-table-row grid grid-cols-12 items-center border-b px-4 py-3 text-sm" data-testid={`lead-row-${lead.id}`}>
               <div className="col-span-3 font-medium">{lead.client_id ? clientName(lead.client_id) : (lead.client_name_raw || "-")}</div>
-              <div className="col-span-4 truncate text-neutral-700">{lead.description}</div>
+              <div className="col-span-4 text-neutral-700"><div className="truncate">{lead.description}</div><ClarificationBadge value={lead.clarification_requested} /></div>
               <div className="col-span-2 pr-4 text-right font-mono">{eur(lead.estimated_value)}</div>
               <div className="col-span-2 flex justify-center">
                 <Badge className={`${STATUS_STYLE[lead.status]} rounded-none font-normal`}>{LEAD_STATUS[lead.status]}</Badge>
@@ -314,7 +316,7 @@ export default function Leads() {
       </div>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-lg rounded-none">
+        <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto rounded-none">
           <DialogHeader>
             <DialogTitle className="font-display">{editing ? "Editar lead" : "Nova lead"}</DialogTitle>
           </DialogHeader>
@@ -363,6 +365,8 @@ export default function Leads() {
               </Select>
             </div>
           </div>
+          <LeadActivityFields form={form} onChange={setForm} />
+          {editing && <CommercialNotesPanel kind="lead" recordId={editing.id} />}
           <DialogFooter>
             <Button variant="ghost" onClick={() => setOpen(false)} className="rounded-none">Cancelar</Button>
             <Button onClick={submit} data-testid="lead-save-btn" className="rounded-none bg-[#002FA7] text-white hover:bg-[#002277]">Guardar</Button>

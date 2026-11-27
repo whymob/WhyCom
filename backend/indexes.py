@@ -23,7 +23,7 @@ SEARCH_INDEXES = {
 
 
 async def ensure_search_indexes() -> None:
-    """Ensure the indexes required by global search are present."""
+    """Ensure indexes for global search, commercial actions and notes are present."""
     operations = []
     for collection_name, fields in SEARCH_INDEXES.items():
         collection = db[collection_name]
@@ -35,5 +35,15 @@ async def ensure_search_indexes() -> None:
             key = ((field, 1),)
             if key not in existing_keys:
                 operations.append(collection.create_index([(field, 1)], name=f"search_{collection_name}_{field}"))
+    operations.append(db.commercial_notes.create_index(
+        [("entity_kind", 1), ("entity_id", 1), ("created_at", -1), ("id", -1)],
+        name="commercial_notes_timeline",
+    ))
+    for collection_name in ("leads", "opportunities", "proposals"):
+        for field in ("next_follow_up_date", "clarification_requested"):
+            operations.append(db[collection_name].create_index(
+                [("owner_id", 1), ("status", 1), (field, 1)],
+                name=f"commercial_{field}",
+            ))
     await asyncio.gather(*operations)
     logger.info("Global search indexes ready")

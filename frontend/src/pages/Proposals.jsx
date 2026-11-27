@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Download } from "lucide-react";
 import { api, formatApiErrorDetail } from "@/lib/api";
 import { eur, PROP_STATUS, dateShort } from "@/lib/fmt";
+import { ClarificationBadge } from "@/components/CommercialNotes";
 import PageHeader from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -260,6 +261,7 @@ export default function Proposals() {
                 <Link to={`/propostas/${proposal.id}`} className="font-mono text-[#002FA7] hover:underline" data-testid={`prop-link-${proposal.id}`}>
                   {proposal.number}
                 </Link>
+                <div><ClarificationBadge value={proposal.clarification_requested} /></div>
                 <div className="text-[10px] text-neutral-500">v{proposal.version} · {dateShort(proposal.created_at)}</div>
               </div>
               <div className="col-span-2 font-medium">{clientName(proposal.client_id)}</div>

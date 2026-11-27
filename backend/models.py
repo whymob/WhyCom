@@ -75,6 +75,11 @@ class Product(BaseModel):
 
 
 class Lead(BaseModel):
+    notes: str = ""
+    clarification_requested: bool = Field(default=False, strict=True)
+    next_follow_up_date: Optional[str] = None
+    next_follow_up_type: Literal["follow_up", "entrega"] = "follow_up"
+    follow_up_history: List[dict] = Field(default_factory=list)
     id: str = Field(default_factory=new_id)
     client_id: Optional[str] = None
     client_name_raw: Optional[str] = ""
@@ -91,6 +96,7 @@ class Lead(BaseModel):
 
 
 class Opportunity(BaseModel):
+    clarification_requested: bool = Field(default=False, strict=True)
     id: str = Field(default_factory=new_id)
     lead_id: Optional[str] = None
     client_id: str
@@ -148,6 +154,7 @@ class NewProposalFromOpportunity(BaseModel):
 
 
 class Proposal(BaseModel):
+    clarification_requested: bool = Field(default=False, strict=True)
     id: str = Field(default_factory=new_id)
     number: str = ""
     version: int = 1

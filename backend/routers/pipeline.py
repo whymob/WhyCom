@@ -6,6 +6,7 @@ import os
 import re
 import math
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -14,7 +15,11 @@ from deps import db, get_current_user, require_roles, now_iso, new_id, logger
 from models import Lead, Opportunity, Proposal, ProposalLine, Order, NewProposalFromOpportunity, compute_proposal_totals
 from helpers import audit_log, notify_proposal_won, invoice_line_vab
 
+from routers.commercial_history import (router as history_router, ACTIVE_STATUSES, commercial_collection,
+                                        validate_commercial_patch, audit_clarification)
+
 router = APIRouter()
+router.include_router(history_router)
 PROPOSAL_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024
 PROPOSAL_ATTACHMENT_DIR = os.environ.get("PROPOSAL_ATTACHMENT_DIR", "/app/uploads")
 OPPORTUNITY_ATTACHMENT_DIR = os.environ.get("OPPORTUNITY_ATTACHMENT_DIR", PROPOSAL_ATTACHMENT_DIR)
@@ -118,6 +123,10 @@ async def list_leads(page: Optional[int] = Query(None, ge=1), page_size: Optiona
 @router.post("/leads", response_model=Lead)
 async def create_lead(payload: Lead, user: dict = Depends(get_current_user)):
     doc = payload.model_dump()
+    if "next_follow_up_date" in doc:
+        doc["next_follow_up_date"] = _follow_up_date(doc["next_follow_up_date"])
+    if doc.get("follow_up_history"):
+        raise HTTPException(422, "Não é possível criar um registo com histórico de ações")
     doc["id"] = new_id()
     doc["owner_id"] = payload.owner_id or user["id"]
     doc["created_at"] = now_iso()
@@ -134,10 +143,18 @@ async def update_lead(lid: str, payload: dict, user: dict = Depends(get_current_
     if payload.get("status") == "descartada" and not payload.get("lost_reason"):
         raise HTTPException(400, "Motivo obrigatório ao descartar lead")
     before = await db.leads.find_one({"id": lid}, {"_id": 0})
+    if not before:
+        raise HTTPException(404, "Lead não encontrada")
+    if "next_follow_up_date" in payload:
+        payload["next_follow_up_date"] = _follow_up_date(payload["next_follow_up_date"])
+    if "next_follow_up_type" in payload:
+        payload["next_follow_up_type"] = _follow_up_type(payload["next_follow_up_type"])
+    await validate_commercial_patch("lead", before, payload, user)
     await db.leads.update_one({"id": lid}, {"$set": payload})
     doc = await db.leads.find_one({"id": lid}, {"_id": 0})
     if not doc:
         raise HTTPException(404, "Lead não encontrada")
+    await audit_clarification("lead", before, doc, user)
     if before and before.get("status") != doc.get("status"):
         await audit_log("status_change", "lead", lid,
                         {"status": before.get("status")},
@@ -173,8 +190,9 @@ async def convert_lead(lid: str, user: dict = Depends(get_current_user)):
         "product_ids": lead.get("product_ids", []),
         "estimated_value": lead.get("estimated_value", 0.0),
         "estimated_vab": 0.0, "probability": 50, "expected_close_date": None,
-        "next_follow_up_date": None, "next_follow_up_type": "follow_up", "follow_up_history": [],
-        "priority": "media", "competitor": "", "notes": "",
+        "next_follow_up_date": lead.get("next_follow_up_date"), "next_follow_up_type": lead.get("next_follow_up_type") or "follow_up", "follow_up_history": [],
+        "priority": "media", "competitor": "", "notes": lead.get("notes") or "",
+        "clarification_requested": bool(lead.get("clarification_requested")),
         "owner_id": user["id"], "status": "aberta", "lost_reason": "",
         "converted_proposal_id": None,
         "created_at": now_iso(), "updated_at": now_iso(),
@@ -210,6 +228,10 @@ async def list_opps(page: Optional[int] = Query(None, ge=1), page_size: Optional
 @router.post("/opportunities", response_model=Opportunity)
 async def create_opp(payload: Opportunity, user: dict = Depends(get_current_user)):
     doc = payload.model_dump()
+    if "next_follow_up_date" in doc:
+        doc["next_follow_up_date"] = _follow_up_date(doc["next_follow_up_date"])
+    if doc.get("follow_up_history"):
+        raise HTTPException(422, "Não é possível criar um registo com histórico de ações")
     doc["id"] = new_id()
     doc["owner_id"] = payload.owner_id or user["id"]
     doc["created_at"] = now_iso()
@@ -230,6 +252,7 @@ async def update_opp(oid: str, payload: dict, user: dict = Depends(get_current_u
         payload["next_follow_up_date"] = _follow_up_date(payload["next_follow_up_date"])
     if "next_follow_up_type" in payload:
         payload["next_follow_up_type"] = _follow_up_type(payload["next_follow_up_type"])
+    await validate_commercial_patch("opportunity", before, payload, user)
     if "probability" in payload:
         probability = _proposal_probability(payload["probability"], default=50)
         if probability != _proposal_probability(before.get("probability"), default=50):
@@ -251,6 +274,7 @@ async def update_opp(oid: str, payload: dict, user: dict = Depends(get_current_u
     doc = await db.opportunities.find_one({"id": oid}, {"_id": 0})
     if not doc:
         raise HTTPException(404, "Oportunidade não encontrada")
+    await audit_clarification("opportunity", before, doc, user)
     if description_changed:
         await audit_log(
             "description_change", "opportunity", oid,
@@ -283,7 +307,7 @@ async def convert_opp(oid: str, user: dict = Depends(get_current_user)):
         "description": opp.get("description", ""), "previous_proposal_id": None,
         "lines": [],
         "valid_until": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
-        "notes": opp.get("description", ""), "sent_at": None, "sent_to": "", "status_change_reason": "", "expected_close_date": opp.get("expected_close_date"), "next_follow_up_date": opp.get("next_follow_up_date") or opp.get("expected_close_date"), "next_follow_up_type": opp.get("next_follow_up_type") or "follow_up", "follow_up_history": opp.get("follow_up_history", []), "owner_id": user["id"], "status": "em_elaboracao",
+        "notes": opp.get("notes") or "", "clarification_requested": bool(opp.get("clarification_requested")), "sent_at": None, "sent_to": "", "status_change_reason": "", "expected_close_date": opp.get("expected_close_date"), "next_follow_up_date": opp.get("next_follow_up_date") or opp.get("expected_close_date"), "next_follow_up_type": opp.get("next_follow_up_type") or "follow_up", "follow_up_history": [], "owner_id": user["id"], "status": "em_elaboracao",
         "lost_reason": "", "converted_order_id": None,
         "total_net": 0.0, "total_vat": 0.0, "total_gross": 0.0, "total_vab": 0.0,
         "probability": _proposal_probability(opp.get("probability"), default=50),
@@ -428,6 +452,7 @@ async def update_proposal(pid: str, payload: dict, user: dict = Depends(get_curr
             if current.get("status") not in PROPOSAL_ACTIVE_STATUS_FLOW[:-1]:
                 raise HTTPException(400, "A probabilidade só pode ser alterada enquanto a proposta estiver ativa")
         payload["probability"] = probability
+    await validate_commercial_patch("proposal", current, payload, user)
     target_status = payload.get("status")
     current_status = current.get("status")
     if target_status and target_status != current_status:
@@ -496,6 +521,7 @@ async def update_proposal(pid: str, payload: dict, user: dict = Depends(get_curr
             asyncio.create_task(notify_proposal_won(doc, client_name))
         except Exception as e:
             logger.error(f"[hook] proposal_won falhou: {e}")
+    await audit_clarification("proposal", current, doc, user)
     return doc
 
 
@@ -568,7 +594,7 @@ async def create_new_proposal_from_opportunity(oid: str, payload: NewProposalFro
         "opportunity_id": oid, "client_id": opportunity["client_id"],
         "description": opportunity.get("description", ""), "previous_proposal_id": previous_id, "replacement_reason": "",
         "lines": [], "valid_until": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
-        "notes": opportunity.get("description", ""), "sent_at": None, "sent_to": "", "status_change_reason": "", "expected_close_date": opportunity.get("expected_close_date"), "next_follow_up_date": opportunity.get("next_follow_up_date") or opportunity.get("expected_close_date"), "next_follow_up_type": opportunity.get("next_follow_up_type") or "follow_up", "follow_up_history": opportunity.get("follow_up_history", []), "owner_id": user["id"], "status": "em_elaboracao",
+        "notes": (previous or opportunity).get("notes") or "", "clarification_requested": bool((previous or opportunity).get("clarification_requested")), "sent_at": None, "sent_to": "", "status_change_reason": "", "expected_close_date": opportunity.get("expected_close_date"), "next_follow_up_date": opportunity.get("next_follow_up_date") or opportunity.get("expected_close_date"), "next_follow_up_type": opportunity.get("next_follow_up_type") or "follow_up", "follow_up_history": [], "owner_id": user["id"], "status": "em_elaboracao",
         "lost_reason": "", "converted_order_id": None, "total_net": 0.0, "total_vat": 0.0,
         "total_gross": 0.0, "total_vab": 0.0, "probability": _proposal_probability(opportunity.get("probability"), default=50), "created_at": now_iso(), "updated_at": now_iso(),
     }
@@ -749,11 +775,6 @@ async def delete_proposal_attachment(pid: str, user: dict = Depends(get_current_
 
 
 # ------------- Trabalho comercial: O meu dia + Kanban -------------
-WORKDAY_PROPOSAL_STATUSES = {"em_elaboracao", "enviada", "em_negociacao"}
-WORKDAY_OPPORTUNITY_STATUSES = {"aberta", "em_analise"}
-WORKDAY_ORDER_STATUSES = {"aberta", "em_planeamento", "em_faturacao", "parcialmente_faturada"}
-
-
 def _work_scope(user: dict, owner_id: Optional[str]) -> dict:
     """Comerciais veem apenas a sua carteira; admins/CEO podem filtrar a equipa."""
     if user.get("role") in {"admin", "ceo"} and owner_id:
@@ -787,10 +808,8 @@ def _follow_up_type(value: object) -> str:
 
 
 async def _apply_workday_follow_up(kind: str, record_id: str, payload: dict, user: dict):
-    if kind not in {"opportunity", "proposal"}:
-        raise HTTPException(404, "Tipo de registo inválido")
-    collection = db.opportunities if kind == "opportunity" else db.proposals
-    active_statuses = WORKDAY_OPPORTUNITY_STATUSES if kind == "opportunity" else WORKDAY_PROPOSAL_STATUSES
+    collection = commercial_collection(kind)
+    active_statuses = ACTIVE_STATUSES[kind]
     record = await collection.find_one({"id": record_id}, {"_id": 0})
     if not record:
         raise HTTPException(404, "Registo não encontrado")
@@ -802,28 +821,39 @@ async def _apply_workday_follow_up(kind: str, record_id: str, payload: dict, use
     action = str(payload.get("action") or "")
     if action not in {"complete", "reschedule"}:
         raise HTTPException(422, "A ação deve ser concluir ou reagendar")
-    current_due_date = _follow_up_date(record.get("next_follow_up_date") or (record.get("expected_close_date") if kind == "opportunity" else None), required=True)
+    current_date = record.get("next_follow_up_date")
+    if kind == "opportunity" and "next_follow_up_date" not in record:
+        current_date = record.get("expected_close_date")
+    current_due_date = _follow_up_date(current_date, required=action == "complete")
     next_due_date = _follow_up_date(payload.get("next_follow_up_date"), required=action == "reschedule")
     action_type = _follow_up_type(payload.get("next_follow_up_type") or record.get("next_follow_up_type"))
     note = str(payload.get("note") or "").strip()
+    if len(note) > 10000:
+        raise HTTPException(422, "A nota deve ter até 10000 caracteres")
     now = now_iso()
+    history_action = "completed" if action == "complete" else ("rescheduled" if current_due_date else "scheduled")
     history_entry = {
-        "id": new_id(), "action": "completed" if action == "complete" else "rescheduled",
+        "id": new_id(), "action": history_action,
         "performed_at": now, "performed_by_id": user.get("id"), "performed_by": user.get("name") or user.get("email") or "Utilizador",
         "due_date": current_due_date, "next_due_date": next_due_date,
         "type": action_type, "note": note,
     }
-    history = list(record.get("follow_up_history") or [])
-    history.append(history_entry)
-    await collection.update_one({"id": record_id}, {"$set": {
+    update_filter = {"id": record_id, "status": record["status"]}
+    update_filter["updated_at"] = record["updated_at"] if "updated_at" in record else {"$exists": False}
+    if "next_follow_up_date" in record:
+        update_filter["next_follow_up_date"] = record["next_follow_up_date"]
+    else:
+        update_filter["next_follow_up_date"] = {"$exists": False}
+    result = await collection.update_one(update_filter, {"$set": {
         "next_follow_up_date": next_due_date,
         "next_follow_up_type": action_type,
-        "follow_up_history": history,
         "updated_at": now,
-    }})
+    }, "$push": {"follow_up_history": history_entry}})
+    if not result.matched_count:
+        raise HTTPException(409, "A ação foi alterada por outro utilizador. Atualize e tente novamente.")
     updated = await collection.find_one({"id": record_id}, {"_id": 0})
     await audit_log(
-        "follow_up_completed" if action == "complete" else "follow_up_rescheduled", kind, record_id,
+        f"follow_up_{history_action}", kind, record_id,
         {"next_follow_up_date": current_due_date},
         {"next_follow_up_date": next_due_date, "type": action_type}, user, note,
     )
@@ -874,65 +904,81 @@ async def update_workday_follow_up(kind: str, record_id: str, payload: dict, use
 
 @router.get("/workday")
 async def workday(owner_id: Optional[str] = Query(None), user: dict = Depends(get_current_user)):
-    """Fila diária de trabalho, construída a partir dos prazos comerciais existentes."""
-    today = datetime.now(timezone.utc).date()
+    """Scheduled commercial actions and pending clarification requests."""
+    today = datetime.now(ZoneInfo("Europe/Lisbon")).date()
     today_key = today.isoformat()
     next_week_key = (today + timedelta(days=7)).isoformat()
     scope = _work_scope(user, owner_id)
-
-    proposal_query = {**scope, "status": {"$in": list(WORKDAY_PROPOSAL_STATUSES)}, "next_follow_up_date": {"$exists": True, "$ne": None}}
-    opportunity_query = {**scope, "status": {"$in": list(WORKDAY_OPPORTUNITY_STATUSES)}, "$or": [
-        {"next_follow_up_date": {"$exists": True, "$ne": None}},
-        {"next_follow_up_date": {"$exists": False}, "expected_close_date": {"$exists": True, "$ne": None}},
-    ]}
-    proposals, opportunities = await asyncio.gather(
-        db.proposals.find(proposal_query, {"_id": 0}).to_list(500),
-        db.opportunities.find(opportunity_query, {"_id": 0}).to_list(500),
-    )
-    client_ids = {item.get("client_id") for item in proposals + opportunities if item.get("client_id")}
-    owner_ids = {item.get("owner_id") for item in proposals + opportunities if item.get("owner_id")}
+    due_filter = {"$exists": True, "$nin": [None, ""], "$lt": (today + timedelta(days=8)).isoformat()}
+    queries = {}
+    for kind, statuses in ACTIVE_STATUSES.items():
+        alternatives = [{"next_follow_up_date": due_filter}, {"clarification_requested": True}]
+        if kind == "opportunity":
+            # Explicit null means a completed action; only old records without the field use closing date.
+            alternatives.append({"next_follow_up_date": {"$exists": False}, "expected_close_date": due_filter})
+        queries[kind] = {**scope, "status": {"$in": list(statuses)}, "$or": alternatives}
+    kinds = list(queries)
+    batches = await asyncio.gather(*[
+        commercial_collection(kind).find(queries[kind], {"_id": 0, "lines": 0, "attachment": 0, "attachments": 0}).to_list(None)
+        for kind in kinds
+    ])
+    all_records = [record for batch in batches for record in batch]
+    client_ids = {r.get("client_id") for r in all_records if r.get("client_id")}
+    owner_ids = {r.get("owner_id") for r in all_records if r.get("owner_id")}
     clients, owners = await asyncio.gather(
-        db.clients.find({"id": {"$in": list(client_ids)}}, {"_id": 0, "id": 1, "name": 1}).to_list(len(client_ids) or 1),
-        db.users.find({"id": {"$in": list(owner_ids)}}, {"_id": 0, "id": 1, "name": 1}).to_list(len(owner_ids) or 1),
+        db.clients.find({"id": {"$in": list(client_ids)}}, {"_id": 0, "id": 1, "name": 1}).to_list(None),
+        db.users.find({"id": {"$in": list(owner_ids)}}, {"_id": 0, "id": 1, "name": 1}).to_list(None),
     )
-    client_names = {item["id"]: item.get("name", "-") for item in clients}
-    owner_names = {item["id"]: item.get("name", "-") for item in owners}
-
+    client_names = {r["id"]: r.get("name", "-") for r in clients}
+    owner_names = {r["id"]: r.get("name", "-") for r in owners}
+    note_summaries = {}
+    refs = [{"entity_kind": kind, "entity_id": record["id"]} for kind, batch in zip(kinds, batches) for record in batch]
+    if refs:
+        cursor = await db.commercial_notes.aggregate([
+            {"$match": {"$or": refs}}, {"$sort": {"created_at": -1, "id": -1}},
+            {"$group": {"_id": {"kind": "$entity_kind", "id": "$entity_id"},
+                         "latest": {"$first": "$$ROOT"}, "count": {"$sum": 1}}},
+        ])
+        for row in await cursor.to_list(None):
+            note_summaries[(row["_id"]["kind"], row["_id"]["id"])] = row
     items = []
-    for proposal in proposals:
-        due_date = _work_date(proposal.get("next_follow_up_date"))
-        if not due_date:
-            continue
-        items.append({
-            "id": proposal["id"], "kind": "proposal", "kind_label": "Proposta",
-            "title": proposal.get("number") or "Proposta", "description": proposal.get("description") or "",
-            "client": client_names.get(proposal.get("client_id"), "-"), "owner": owner_names.get(proposal.get("owner_id"), "-"),
-            "status": proposal.get("status"), "due_date": due_date, "href": f"/propostas/{proposal['id']}",
-            "value": proposal.get("total_net", 0), "follow_up_type": proposal.get("next_follow_up_type") or "follow_up",
-        })
-    for opportunity in opportunities:
-        due_date = _work_date(opportunity.get("next_follow_up_date") or opportunity.get("expected_close_date"))
-        if not due_date:
-            continue
-        items.append({
-            "id": opportunity["id"], "kind": "opportunity", "kind_label": "Negociação",
-            "title": opportunity.get("description") or "Oportunidade", "description": "",
-            "client": client_names.get(opportunity.get("client_id"), "-"), "owner": owner_names.get(opportunity.get("owner_id"), "-"),
-            "status": opportunity.get("status"), "due_date": due_date, "href": f"/oportunidades/{opportunity['id']}",
-            "value": opportunity.get("estimated_value", 0), "follow_up_type": opportunity.get("next_follow_up_type") or "follow_up",
-        })
-
-    overdue = sorted((item for item in items if item["due_date"] < today_key), key=lambda item: item["due_date"])
-    due_today = sorted((item for item in items if item["due_date"] == today_key), key=lambda item: item["kind"])
-    upcoming = sorted((item for item in items if today_key < item["due_date"] <= next_week_key), key=lambda item: item["due_date"])
+    labels = {"lead": "Lead", "opportunity": "Oportunidade", "proposal": "Proposta"}
+    paths = {"lead": "leads", "opportunity": "oportunidades", "proposal": "propostas"}
+    for kind, batch in zip(kinds, batches):
+        for record in batch:
+            due_date = _work_date(record.get("next_follow_up_date"))
+            if kind == "opportunity" and "next_follow_up_date" not in record:
+                due_date = _work_date(record.get("expected_close_date"))
+            summary = note_summaries.get((kind, record["id"]), {})
+            latest = summary.get("latest") or {}
+            last_action = next((a for a in reversed(record.get("follow_up_history") or []) if a.get("note")), {})
+            preview = latest.get("text") or record.get("notes") or ""
+            if last_action and last_action.get("performed_at", "") > latest.get("created_at", ""):
+                preview = last_action["note"]
+            items.append({
+                "id": record["id"], "kind": kind, "kind_label": labels[kind],
+                "title": (record.get("number") if kind == "proposal" else record.get("description")) or labels[kind],
+                "description": record.get("description", "") if kind == "proposal" else "",
+                "client": client_names.get(record.get("client_id"), record.get("client_name_raw") or "-"),
+                "owner": owner_names.get(record.get("owner_id"), "-"), "status": record.get("status"),
+                "due_date": due_date, "href": f"/{paths[kind]}/{record['id']}",
+                "value": record.get("total_net", 0) if kind == "proposal" else record.get("estimated_value", 0),
+                "follow_up_type": record.get("next_follow_up_type") or "follow_up",
+                "notes_preview": preview[:240], "notes_count": summary.get("count", 0),
+                "clarification_requested": bool(record.get("clarification_requested")),
+            })
+    overdue = sorted((r for r in items if r["due_date"] and r["due_date"] < today_key), key=lambda r: r["due_date"])
+    due_today = sorted((r for r in items if r["due_date"] == today_key), key=lambda r: r["kind"])
+    upcoming = sorted((r for r in items if today_key < r["due_date"] <= next_week_key), key=lambda r: r["due_date"])
+    clarifications = sorted((r for r in items if r["clarification_requested"]), key=lambda r: (r["due_date"] or "9999", r["title"]))
     return {
-        "date": today_key,
-        "scope": "team" if not scope else "owner",
-        "summary": {"overdue": len(overdue), "today": len(due_today), "upcoming": len(upcoming)},
+        "date": today_key, "scope": "team" if not scope else "owner",
+        "summary": {"overdue": len(overdue), "today": len(due_today), "upcoming": len(upcoming), "clarifications": len(clarifications)},
         "sections": [
             {"key": "overdue", "label": "Em atraso", "items": overdue},
             {"key": "today", "label": "Para hoje", "items": due_today},
             {"key": "upcoming", "label": "Próximos 7 dias", "items": upcoming},
+            {"key": "clarifications", "label": "Pedidos de esclarecimento", "items": clarifications},
         ],
     }
 
@@ -980,11 +1026,11 @@ async def workboard(owner_id: Optional[str] = Query(None), user: dict = Depends(
             "due_date": _work_date(due_date), "href": href,
             "opportunity_id": item.get("opportunity_id"), "has_attachment": bool(item.get("attachment")),
             "expected_close_date": _work_date(item.get("expected_close_date")), "next_follow_up_type": item.get("next_follow_up_type") or "follow_up",
-            "has_valid_lines": has_valid_proposal_line,
+            "has_valid_lines": has_valid_proposal_line, "clarification_requested": bool(item.get("clarification_requested")),
         }
 
     columns = [
-        {"key": "leads", "label": "Leads", "items": [card(item, "lead", f"/leads/{item['id']}", item.get("description") or item.get("id", "Lead")) for item in leads]},
+        {"key": "leads", "label": "Leads", "items": [card(item, "lead", f"/leads/{item['id']}", item.get("description") or item.get("id", "Lead"), item.get("next_follow_up_date")) for item in leads]},
         {"key": "opportunities", "label": "Oportunidades", "items": [card(item, "opportunity", f"/oportunidades/{item['id']}", item.get("description") or "Oportunidade", item.get("expected_close_date")) for item in opportunities]},
         {"key": "proposals", "label": "Propostas", "items": [card(item, "proposal", f"/propostas/{item['id']}", item.get("number") or "Proposta", item.get("next_follow_up_date")) for item in proposals]},
         {"key": "orders", "label": "Encomendas", "items": [card(item, "order", f"/encomendas/{item['id']}", item.get("number") or "Encomenda") for item in orders]},
