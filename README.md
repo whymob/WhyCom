@@ -220,6 +220,12 @@ Documentacao de containers:
 | Desenvolvimento com configuração principal | `docker compose up --build` | `backend/.env` | destino definido por `MONGO_URL` |
 | Simulação financeira local | `docker compose -f docker-compose.yml -f docker-compose.production.yml up --build` | `backend/.env.production` | container `mongo`; nunca apontar a dados reais |
 
+O MongoDB do ambiente isolado usa o replica set de um nó `whycom-workspace-rs`, inicializado pelo healthcheck. O backend aguarda a eleição do primário antes de iniciar. Isto permite testar transações, mas não oferece redundância nem altera o MongoDB de produção. O volume existente é preservado; antes de converter outro banco, faça um backup e teste a recuperação. Para ligação a partir do host, use `mongodb://localhost:27018/?directConnection=true`: o endereço anunciado pelo replica set é interno à rede Docker. A conversão de produção requer uma avaliação própria de disponibilidade, segurança, backups e configuração dos clientes.
+
+A edição do plano, reprogramação de saldo, emissão e anulação de faturas requerem MongoDB com suporte a transações. Não implante esta versão num MongoDB independente: estas operações devolverão erro 503 até o banco suportar transações. Para executar os testes de integração no ambiente isolado, copie `backend/tests/test_reschedule_transactions.py` para `/tmp/test_reschedule_transactions.py` no container `whymob-workspace-backend` com `docker cp` e execute `docker exec -e RUN_MONGO_TRANSACTION_TESTS=1 -e PYTHONPATH=/app whymob-workspace-backend python /tmp/test_reschedule_transactions.py`.
+
+Os pedidos que editam ou reprogramam o plano, emitem ou anulam faturas devem incluir `plan_version`, obtida de `GET /api/orders/{id}/plan`. Uma versão desatualizada recebe HTTP 409; a aplicação deve atualizar o plano e pedir ao utilizador que reveja a operação. A ausência da versão recebe HTTP 400, pelo que integrações e clientes antigos precisam ser atualizados em conjunto com o backend.
+
 ## Ambientes e deploy
 
 - [Ambientes e Variaveis](docs/AMBIENTES_E_VARIAVEIS.md)

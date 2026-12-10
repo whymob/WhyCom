@@ -27,7 +27,7 @@ def invoice_line_vab(line: dict, order: dict, amount: float | None = None) -> fl
     return round(order_vab * line_amount / order_net, 2) if order_net else 0.0
 
 
-async def audit_log(action: str, entity: str, entity_id: str, before, after, user: dict, reason: str = ""):
+async def audit_log(action: str, entity: str, entity_id: str, before, after, user: dict, reason: str = "", session=None):
     doc = {
         "id": new_id(),
         "at": now_iso(),
@@ -40,7 +40,10 @@ async def audit_log(action: str, entity: str, entity_id: str, before, after, use
         "after": after,
         "reason": reason,
     }
-    await db.audit_log.insert_one(doc)
+    if session is None:
+        await db.audit_log.insert_one(doc)
+    else:
+        await db.audit_log.insert_one(doc, session=session)
 
 
 async def get_order_or_404(oid: str) -> dict:

@@ -1,5 +1,7 @@
 """Finance: Billing Plans, Invoices, Payments, Alerts."""
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pymongo.errors import OperationFailure
 import csv
 import io
 import math
@@ -8,7 +10,7 @@ import unicodedata
 from typing import Optional
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
-from deps import db, get_current_user, require_roles, now_iso, new_id, TOLERANCE
+from deps import db, mongo_client, get_current_user, require_roles, now_iso, new_id, TOLERANCE
 from helpers import audit_log, get_order_or_404, recalc_order_status, compute_alerts
 
 router = APIRouter()
@@ -88,177 +90,217 @@ def _canonical_import_row(raw: dict, index: int) -> dict:
 
 
 # ------------- Billing Plan -------------
+PLAN_VERSION_CONFLICT = "O plano foi alterado por outro utilizador. Atualize a página e reveja os valores antes de tentar novamente."
+
+
+async def _advance_plan_version(order, payload, session):
+    expected = payload.get("plan_version")
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+        raise HTTPException(400, "A versão do plano é obrigatória. Atualize a página e tente novamente.")
+    current = order.get("plan_version", 0)
+    if current != expected:
+        raise HTTPException(409, PLAN_VERSION_CONFLICT)
+    version_filter = {"plan_version": current} if "plan_version" in order else {"plan_version": {"$exists": False}}
+    result = await db.orders.update_one({"id": order["id"], **version_filter}, {"$inc": {"plan_version": 1}}, session=session)
+    if result.matched_count != 1:
+        raise HTTPException(409, PLAN_VERSION_CONFLICT)
+
+
 @router.get("/orders/{oid}/plan")
 async def get_plan(oid: str, user: dict = Depends(get_current_user)):
-    await get_order_or_404(oid)
-    lines = await db.plan_lines.find({"order_id": oid}, {"_id": 0}).sort("expected_date", 1).to_list(1000)
-    return {"order_id": oid, "lines": lines}
+    # The version is incremented atomically with every plan change. Checking it
+    # on both sides of the read avoids returning lines with an unrelated version.
+    for _ in range(5):
+        order = await get_order_or_404(oid)
+        version = order.get("plan_version", 0)
+        lines = await db.plan_lines.find({"order_id": oid}, {"_id": 0}).sort("expected_date", 1).to_list(1000)
+        current = await get_order_or_404(oid)
+        if current.get("plan_version", 0) == version:
+            return {"order_id": oid, "lines": lines, "plan_version": version}
+    raise HTTPException(409, PLAN_VERSION_CONFLICT)
 
 
 @router.put("/orders/{oid}/plan")
 async def replace_plan(oid: str, payload: dict, user: dict = Depends(get_current_user)):
-    order = await get_order_or_404(oid)
-    if order.get("status") == "cancelada":
-        raise HTTPException(400, "Encomenda anulada: o plano não pode ser alterado")
-    active_invoice = await db.invoices.find_one({"order_id": oid, "status": {"$ne": "anulada"}}, {"_id": 0, "number": 1})
-    change_reason = str(payload.get("change_reason") or "").strip()
-    if active_invoice and user.get("role") != "admin":
-        raise HTTPException(403, "A alteração de um plano com faturação ativa requer um administrador")
-    if active_invoice and not change_reason:
-        raise HTTPException(400, "Indique o motivo da alteração do plano")
-    lines_in = payload.get("lines", [])
-    existing = await db.plan_lines.find({"order_id": oid}, {"_id": 0}).to_list(1000)
-    used_ids = {
-        ln["id"] for ln in existing
-        if float(ln.get("invoiced_amount") or 0) >= float(ln.get("value") or 0) - TOLERANCE
-        and float(ln.get("invoiced_amount") or 0) > TOLERANCE
-    }
-    existing_by_id = {ln["id"]: ln for ln in existing}
-    existing_ids = {ln["id"] for ln in existing}
-    existing_active_total = sum(float(ln.get("value") or 0) for ln in existing if ln.get("status") != "cancelada")
-    requested_total = sum(float(ln.get("value") or 0) for ln in lines_in if ln.get("status") != "cancelada")
-    if requested_total > float(order.get("total_net") or 0) + TOLERANCE:
-        raise HTTPException(400, "O plano de faturação excede o valor da encomenda")
-    has_new_line = any(ln.get("id") not in existing_ids for ln in lines_in)
-    if has_new_line and existing_active_total + TOLERANCE >= float(order.get("total_net") or 0):
-        raise HTTPException(400, "Esta encomenda nao tem valor disponivel para uma nova linha de faturacao")
-    new_lines = []
-    for ln in lines_in:
-        line_id = ln.get("id")
-        if line_id and line_id in used_ids:
-            continue
-        current = existing_by_id.get(line_id)
-        if current and float(current.get("invoiced_amount") or 0) > TOLERANCE:
-            if any(ln.get(field) != current.get(field) for field in ("source_item_key", "type", "description", "expected_date")):
-                raise HTTPException(400, "Os dados de uma linha parcialmente faturada não podem ser alterados")
-            invoiced_amount = float(current.get("invoiced_amount") or 0)
-            requested_value = float(ln.get("value") or 0)
-            if requested_value + TOLERANCE < invoiced_amount:
-                raise HTTPException(400, "O valor da linha não pode ficar abaixo do valor já faturado")
+    async def replace(session):
+        order = await db.orders.find_one({"id": oid}, {"_id": 0}, session=session)
+        if not order:
+            raise HTTPException(404, "Encomenda não encontrada")
+        if order.get("status") == "cancelada":
+            raise HTTPException(400, "Encomenda anulada: o plano não pode ser alterado")
+        active_invoice = await db.invoices.find_one({"order_id": oid, "status": {"$ne": "anulada"}}, {"_id": 0, "number": 1}, session=session)
+        change_reason = str(payload.get("change_reason") or "").strip()
+        if active_invoice and user.get("role") != "admin":
+            raise HTTPException(403, "A alteração de um plano com faturação ativa requer um administrador")
+        if active_invoice and not change_reason:
+            raise HTTPException(400, "Indique o motivo da alteração do plano")
+        await _advance_plan_version(order, payload, session)
+        lines_in = payload.get("lines", [])
+        existing = await db.plan_lines.find({"order_id": oid}, {"_id": 0}, session=session).to_list(1000)
+        used_ids = {
+            ln["id"] for ln in existing
+            if _reschedule_cents(ln.get("invoiced_amount") or 0) >= _reschedule_cents(ln.get("value") or 0)
+            and _reschedule_cents(ln.get("invoiced_amount") or 0) > 0
+        }
+        existing_by_id = {ln["id"]: ln for ln in existing}
+        existing_ids = {ln["id"] for ln in existing}
+        existing_active_total = sum(float(ln.get("value") or 0) for ln in existing if ln.get("status") != "cancelada")
+        requested_total = sum(float(ln.get("value") or 0) for ln in lines_in if ln.get("status") != "cancelada")
+        if requested_total > float(order.get("total_net") or 0) + TOLERANCE:
+            raise HTTPException(400, "O plano de faturação excede o valor da encomenda")
+        has_new_line = any(ln.get("id") not in existing_ids for ln in lines_in)
+        if has_new_line and existing_active_total + TOLERANCE >= float(order.get("total_net") or 0):
+            raise HTTPException(400, "Esta encomenda nao tem valor disponivel para uma nova linha de faturacao")
+        new_lines = []
+        for ln in lines_in:
+            line_id = ln.get("id")
+            if line_id and line_id in used_ids:
+                continue
+            current = existing_by_id.get(line_id)
+            if current and _reschedule_cents(current.get("invoiced_amount") or 0) > 0:
+                if any(ln.get(field) != current.get(field) for field in ("source_item_key", "type", "description", "expected_date")):
+                    raise HTTPException(400, "Os dados de uma linha parcialmente faturada não podem ser alterados")
+                invoiced_amount = float(current.get("invoiced_amount") or 0)
+                requested_value = float(ln.get("value") or 0)
+                if _reschedule_cents(requested_value) < _reschedule_cents(invoiced_amount):
+                    raise HTTPException(400, "O valor da linha não pode ficar abaixo do valor já faturado")
+                new_lines.append({
+                    **current,
+                    "value": round(requested_value, 2),
+                    "status": "faturada" if _reschedule_cents(requested_value) == _reschedule_cents(invoiced_amount) else "parcialmente_faturada",
+                })
+                continue
             new_lines.append({
-                **current,
-                "value": round(requested_value, 2),
-                "status": "faturada" if abs(requested_value - invoiced_amount) <= TOLERANCE else "parcialmente_faturada",
+                "id": new_id(),
+                "order_id": oid,
+                "source_item_key": ln.get("source_item_key"),
+                "type": ln.get("type", "projeto"),
+                "description": ln.get("description", ""),
+                "expected_date": ln.get("expected_date"),
+                "value": float(ln.get("value") or 0),
+                "invoiced_amount": 0.0,
+                "status": "planeada",
+                "created_at": now_iso(),
             })
-            continue
-        new_lines.append({
-            "id": new_id(),
-            "order_id": oid,
-            "source_item_key": ln.get("source_item_key"),
-            "type": ln.get("type", "projeto"),
-            "description": ln.get("description", ""),
-            "expected_date": ln.get("expected_date"),
-            "value": float(ln.get("value") or 0),
-            "invoiced_amount": 0.0,
-            "status": "planeada",
-            "created_at": now_iso(),
-        })
-    await db.plan_lines.delete_many({"order_id": oid, "id": {"$nin": list(used_ids)}})
-    if new_lines:
-        await db.plan_lines.insert_many(new_lines)
-    if active_invoice:
-        await audit_log(
-            "update",
-            "billing_plan",
-            oid,
-            {"active_invoice": active_invoice.get("number")},
-            {"line_count": len(new_lines) + len(used_ids)},
-            user,
-            change_reason,
-        )
-    all_lines = await db.plan_lines.find({"order_id": oid}, {"_id": 0}).sort("expected_date", 1).to_list(1000)
+        await db.plan_lines.delete_many({"order_id": oid, "id": {"$nin": list(used_ids)}}, session=session)
+        if new_lines:
+            await db.plan_lines.insert_many(new_lines, session=session)
+        if active_invoice:
+            await audit_log(
+                "update",
+                "billing_plan",
+                oid,
+                {"active_invoice": active_invoice.get("number")},
+                {"line_count": len(new_lines) + len(used_ids)},
+                user,
+                change_reason,
+                session=session,
+            )
+
+    try:
+        async with mongo_client.start_session() as session:
+            await session.with_transaction(replace)
+    except OperationFailure as exc:
+        if exc.code in (20, 303):
+            raise HTTPException(503, "A alteração do plano requer um MongoDB configurado para transações") from exc
+        raise
     await recalc_order_status(oid)
-    return {"order_id": oid, "lines": all_lines}
+    return await get_plan(oid, user)
+
+
+def _reschedule_cents(value):
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount != amount.quantize(Decimal("0.01")):
+            raise ValueError()
+        return int(amount * 100)
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        raise HTTPException(400, "Indique um valor válido com até duas casas decimais")
 
 
 @router.post("/orders/{oid}/plan/reschedule")
 async def reschedule_plan_balance(oid: str, payload: dict, user: dict = Depends(get_current_user)):
-    """Move balances into existing future plan lines without creating lines."""
-    order = await get_order_or_404(oid)
-    if order.get("status") == "cancelada":
-        raise HTTPException(400, "Encomenda anulada: o plano não pode ser reprogramado")
+    """Atomically transfer unbilled amounts between existing plan lines."""
+    allocations = payload.get("allocations")
+    if not isinstance(allocations, list) or not allocations or len(allocations) > 100:
+        raise HTTPException(400, "Indique entre uma e 100 transferências")
+    moves = []
+    for item in allocations:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "Transferência inválida")
+        source, target = item.get("source_line_id"), item.get("target_line_id")
+        amount = _reschedule_cents(item.get("value"))
+        if not isinstance(source, str) or not isinstance(target, str) or source == target or amount <= 0:
+            raise HTTPException(400, "Escolha linhas diferentes e um valor superior a zero")
+        moves.append((source, target, amount))
+    sources = {source for source, _, _ in moves}
+    targets = {target for _, target, _ in moves}
+    if sources & targets:
+        raise HTTPException(400, "Uma linha não pode ser origem e destino na mesma operação")
+    reason = str(payload.get("reason") or "Reprogramação de saldo por faturar").strip()
+    if not reason:
+        raise HTTPException(400, "Indique o motivo da reprogramação")
 
-    active_invoice = await db.invoices.find_one({"order_id": oid, "status": {"$ne": "anulada"}}, {"_id": 0, "number": 1})
-    if active_invoice and user.get("role") not in {"admin", "comercial"}:
-        raise HTTPException(403, "A reprogramação com faturação ativa requer perfil admin ou comercial")
+    async def transfer(session):
+        order = await db.orders.find_one({"id": oid}, {"_id": 0}, session=session)
+        if not order:
+            raise HTTPException(404, "Encomenda não encontrada")
+        if order.get("status") == "cancelada":
+            raise HTTPException(400, "Encomenda anulada: o plano não pode ser reprogramado")
+        active_invoice = await db.invoices.find_one(
+            {"order_id": oid, "status": {"$ne": "anulada"}}, {"_id": 0, "number": 1}, session=session)
+        if active_invoice and user.get("role") not in {"admin", "comercial"}:
+            raise HTTPException(403, "A reprogramação com faturação ativa requer perfil admin ou comercial")
+        await _advance_plan_version(order, payload, session)
+        lines = await db.plan_lines.find(
+            {"order_id": oid, "status": {"$ne": "cancelada"}}, {"_id": 0}, session=session).to_list(1000)
+        by_id = {line["id"]: line for line in lines}
+        outgoing, incoming = {}, {}
+        for source, target, amount in moves:
+            if source not in by_id or target not in by_id:
+                raise HTTPException(400, "Linha de plano inválida ou cancelada")
+            outgoing[source] = outgoing.get(source, 0) + amount
+            incoming[target] = incoming.get(target, 0) + amount
+        for target in targets:
+            if _reschedule_cents(by_id[target].get("invoiced_amount") or 0) != 0:
+                raise HTTPException(400, "O destino não pode ter faturação")
+        for source, amount in outgoing.items():
+            line = by_id[source]
+            available = _reschedule_cents(line.get("value") or 0) - _reschedule_cents(line.get("invoiced_amount") or 0)
+            if amount > available:
+                raise HTTPException(400, "O valor transferido excede o saldo por faturar da origem")
+        changed = []
+        timestamp = now_iso()
+        for line_id in sorted(sources | targets):
+            line = by_id[line_id]
+            new_cents = _reschedule_cents(line.get("value") or 0) - outgoing.get(line_id, 0) + incoming.get(line_id, 0)
+            invoiced = _reschedule_cents(line.get("invoiced_amount") or 0)
+            status = "faturada" if invoiced > 0 and invoiced == new_cents else ("parcialmente_faturada" if invoiced > 0 else "planeada")
+            before = {key: line.get(key) for key in ("id", "value", "invoiced_amount", "status", "expected_date")}
+            after = {**before, "value": new_cents / 100, "status": status}
+            await db.plan_lines.update_one(
+                {"id": line_id, "order_id": oid},
+                {"$set": {"value": new_cents / 100, "status": status, "rescheduled_at": timestamp}}, session=session)
+            changed.append({"before": before, "after": after})
+        await db.audit_log.insert_one({
+            "id": new_id(), "at": timestamp, "user_id": user.get("id", "system"),
+            "user_name": user.get("name", "system"), "action": "reschedule", "entity": "billing_plan",
+            "entity_id": oid, "before": {"lines": [c["before"] for c in changed]},
+            "after": {"lines": [c["after"] for c in changed],
+                      "allocations": [{"source_line_id": s, "target_line_id": t, "value": v / 100} for s, t, v in moves]},
+            "reason": reason,
+        }, session=session)
+        return sum(amount for _, _, amount in moves) / 100
 
-    allocations = payload.get("allocations") or []
-    if not isinstance(allocations, list) or not allocations:
-        raise HTTPException(400, "Indique pelo menos uma reprogramação")
-
-    today = datetime.utcnow().date()
-    lines = await db.plan_lines.find({"order_id": oid, "status": {"$ne": "cancelada"}}, {"_id": 0}).to_list(1000)
-    by_id = {line["id"]: line for line in lines}
-    grouped = {}
-    target_totals = {}
-    for allocation in allocations:
-        source_id = allocation.get("source_line_id")
-        target_id = allocation.get("target_line_id")
-        source = by_id.get(source_id)
-        target = by_id.get(target_id)
-        if not source or not target:
-            raise HTTPException(400, "Linha de plano inválida")
-        source_date = str(source.get("expected_date") or "")[:10]
-        source_is_due = source_date and source_date <= today.isoformat()
-        if source.get("status") != "parcialmente_faturada" and not source_is_due:
-            raise HTTPException(400, "Só é possível reprogramar saldos vencidos ou parcialmente faturados")
-        if source_id == target_id:
-            raise HTTPException(400, "A linha de origem e o mês de destino têm de ser diferentes")
-        target_date = str(target.get("expected_date") or "")[:10]
-        if not target_date or target_date <= today.isoformat():
-            raise HTTPException(400, "O destino tem de ser uma linha futura já planeada")
-        try:
-            amount = round(float(allocation.get("value") or 0), 2)
-        except (TypeError, ValueError):
-            raise HTTPException(400, "Valor de reprogramação inválido")
-        if amount <= TOLERANCE:
-            raise HTTPException(400, "O valor reprogramado deve ser superior a 0,01 €")
-        grouped.setdefault(source_id, []).append({"target_line_id": target_id, "value": amount})
-        target_totals[target_id] = round(target_totals.get(target_id, 0) + amount, 2)
-
-    changed = []
-    for source_id, moves in grouped.items():
-        source = by_id[source_id]
-        invoiced = round(float(source.get("invoiced_amount") or 0), 2)
-        planned = round(float(source.get("value") or 0), 2)
-        remaining = round(planned - invoiced, 2)
-        requested = round(sum(move["value"] for move in moves), 2)
-        if remaining <= TOLERANCE:
-            raise HTTPException(400, f"A linha {source_id} não tem saldo disponível")
-        if abs(requested - remaining) > TOLERANCE:
-            raise HTTPException(400, f"O saldo da linha {source.get('description') or source_id} é {remaining:.2f} €; foi distribuído {requested:.2f} €")
-
-        before = {key: source.get(key) for key in ("id", "value", "invoiced_amount", "status", "expected_date")}
-        await db.plan_lines.update_one(
-            {"id": source_id},
-            {"$set": {
-                "value": invoiced,
-                "status": "faturada" if invoiced > TOLERANCE else "cancelada",
-                "rescheduled_at": now_iso(),
-            }},
-        )
-        changed.append({"before": before, "after": {**before, "value": invoiced, "status": "faturada" if invoiced > TOLERANCE else "cancelada"}})
-    for target_id, amount in target_totals.items():
-        target = by_id[target_id]
-        before = {key: target.get(key) for key in ("id", "value", "invoiced_amount", "status", "expected_date")}
-        new_value = round(float(target.get("value") or 0) + amount, 2)
-        invoiced = round(float(target.get("invoiced_amount") or 0), 2)
-        new_status = "faturada" if abs(new_value - invoiced) <= TOLERANCE and invoiced > TOLERANCE else ("parcialmente_faturada" if invoiced > TOLERANCE else "planeada")
-        await db.plan_lines.update_one({"id": target_id}, {"$set": {"value": new_value, "status": new_status, "rescheduled_at": now_iso()}})
-        changed.append({"before": before, "after": {**before, "value": new_value, "status": new_status}})
-    await audit_log(
-        "reschedule",
-        "billing_plan",
-        oid,
-        {"lines": changed},
-        {"updated_lines": changed, "active_invoice": active_invoice.get("number") if active_invoice else None},
-        user,
-        str(payload.get("reason") or "Reprogramação de saldo por faturar").strip(),
-    )
+    try:
+        async with mongo_client.start_session() as session:
+            total = await session.with_transaction(transfer)
+    except OperationFailure as exc:
+        if exc.code in (20, 303):
+            raise HTTPException(503, "A reprogramação requer um MongoDB configurado para transações") from exc
+        raise
     await recalc_order_status(oid)
-    updated = await db.plan_lines.find({"order_id": oid}, {"_id": 0}).sort("expected_date", 1).to_list(1000)
-    return {"order_id": oid, "lines": updated, "rescheduled_value": round(sum(target_totals.values()), 2)}
-
+    return {**await get_plan(oid, user), "rescheduled_value": total}
 
 @router.get("/orders/{oid}/reconcile")
 async def reconcile(oid: str, user: dict = Depends(get_current_user)):
@@ -351,67 +393,76 @@ async def list_invoices(order_id: Optional[str] = None, client_id: Optional[str]
 @router.post("/invoices")
 async def create_invoice(payload: dict, user: dict = Depends(get_current_user)):
     order_id = payload["order_id"]
-    order = await get_order_or_404(order_id)
-    if order.get("status") == "cancelada":
-        raise HTTPException(400, "Encomenda anulada: não é possível emitir faturas")
-    lines_in = payload.get("lines", [])
-    if not lines_in:
-        raise HTTPException(400, "Fatura deve ter pelo menos 1 linha")
 
-    plan_lines_map = {ln["id"]: ln for ln in await db.plan_lines.find({"order_id": order_id}, {"_id": 0}).to_list(1000)}
-    total_net = 0.0
-    inv_lines = []
-    for ln in lines_in:
-        pl = plan_lines_map.get(ln["plan_line_id"])
-        if not pl:
-            raise HTTPException(400, f"Linha de plano {ln['plan_line_id']} não encontrada")
-        remaining = pl["value"] - pl.get("invoiced_amount", 0)
-        amt = float(ln["amount"])
-        if amt <= 0:
-            raise HTTPException(400, "Valor da linha deve ser > 0")
-        if amt > remaining + TOLERANCE:
-            raise HTTPException(400, f"Excede saldo por faturar da linha (restante {remaining:.2f}€)")
-        order_net = float(order.get("total_net") or 0)
-        order_vab = float(order.get("total_vab") or 0)
-        inv_lines.append({
-            "plan_line_id": pl["id"],
-            "amount": round(amt, 2),
-            "description": ln.get("description") or pl["description"],
-            "vab_amount": round(order_vab * amt / order_net, 2) if order_net else 0.0,
-        })
-        total_net += amt
+    async def create(session):
+        order = await db.orders.find_one({"id": order_id}, {"_id": 0}, session=session)
+        if not order:
+            raise HTTPException(404, "Encomenda não encontrada")
+        if order.get("status") == "cancelada":
+            raise HTTPException(400, "Encomenda anulada: não é possível emitir faturas")
+        await _advance_plan_version(order, payload, session)
+        lines_in = payload.get("lines", [])
+        if not lines_in:
+            raise HTTPException(400, "Fatura deve ter pelo menos 1 linha")
+        plan_lines_map = {ln["id"]: ln for ln in await db.plan_lines.find(
+            {"order_id": order_id}, {"_id": 0}, session=session).to_list(1000)}
+        total_cents = 0
+        inv_lines = []
+        amounts_by_line = {}
+        for ln in lines_in:
+            pl = plan_lines_map.get(ln["plan_line_id"])
+            if not pl or pl.get("status") == "cancelada":
+                raise HTTPException(400, "Linha de plano não encontrada ou cancelada")
+            cents = _reschedule_cents(ln["amount"])
+            if cents <= 0:
+                raise HTTPException(400, "Valor da linha deve ser superior a zero")
+            amounts_by_line[pl["id"]] = amounts_by_line.get(pl["id"], 0) + cents
+            remaining = _reschedule_cents(pl.get("value") or 0) - _reschedule_cents(pl.get("invoiced_amount") or 0)
+            if amounts_by_line[pl["id"]] > remaining:
+                raise HTTPException(400, f"Excede saldo por faturar da linha (restante {remaining / 100:.2f}€)")
+            amt = cents / 100
+            order_net = float(order.get("total_net") or 0)
+            order_vab = float(order.get("total_vab") or 0)
+            inv_lines.append({
+                "plan_line_id": pl["id"], "amount": amt,
+                "description": ln.get("description") or pl.get("description", ""),
+                "vab_amount": round(order_vab * amt / order_net, 2) if order_net else 0.0,
+            })
+            total_cents += cents
+        total_net = total_cents / 100
+        vat_pct = float(payload.get("vat_pct") or 23)
+        invoice = {
+            "id": new_id(),
+            "number": payload.get("number") or f"FT-{datetime.now().year}-{(await db.invoices.count_documents({}, session=session)) + 1:04d}",
+            "external_invoice_number": (payload.get("external_invoice_number") or "").strip(),
+            "order_id": order_id, "client_id": order["client_id"],
+            "issued_at": payload.get("issued_at") or now_iso(), "vat_pct": vat_pct,
+            "lines": inv_lines, "total_net": total_net, "total_vat": round(total_net * (vat_pct / 100), 2),
+            "received_amount": 0.0, "status": "emitida", "cancel_reason": "",
+            "notes": payload.get("notes") or "", "created_at": now_iso(),
+        }
+        invoice["total_gross"] = round(invoice["total_net"] + invoice["total_vat"], 2)
+        # Both invoicing and rescheduling write the plan lines inside transactions.
+        # MongoDB retries a transaction if a concurrent writer changes those lines.
+        for line_id in sorted(amounts_by_line):
+            pl = plan_lines_map[line_id]
+            new_cents = _reschedule_cents(pl.get("invoiced_amount") or 0) + amounts_by_line[line_id]
+            status = "faturada" if new_cents == _reschedule_cents(pl.get("value") or 0) else "parcialmente_faturada"
+            await db.plan_lines.update_one({"id": line_id, "order_id": order_id},
+                {"$set": {"invoiced_amount": new_cents / 100, "status": status}}, session=session)
+        await db.invoices.insert_one(invoice, session=session)
+        invoice.pop("_id", None)
+        return invoice
 
-    vat_pct = float(payload.get("vat_pct") or 23)
-    invoice = {
-        "id": new_id(),
-        "number": payload.get("number") or f"FT-{datetime.now().year}-{(await db.invoices.count_documents({})) + 1:04d}",
-        "external_invoice_number": (payload.get("external_invoice_number") or "").strip(),
-        "order_id": order_id,
-        "client_id": order["client_id"],
-        "issued_at": payload.get("issued_at") or now_iso(),
-        "vat_pct": vat_pct,
-        "lines": inv_lines,
-        "total_net": round(total_net, 2),
-        "total_vat": round(total_net * (vat_pct / 100), 2),
-        "received_amount": 0.0,
-        "status": "emitida",
-        "cancel_reason": "",
-        "notes": payload.get("notes") or "",
-        "created_at": now_iso(),
-    }
-    invoice["total_gross"] = round(invoice["total_net"] + invoice["total_vat"], 2)
-    await db.invoices.insert_one(invoice)
-
-    for il in inv_lines:
-        pl = plan_lines_map[il["plan_line_id"]]
-        new_amt = pl.get("invoiced_amount", 0) + il["amount"]
-        status = "faturada" if abs(new_amt - pl["value"]) <= TOLERANCE else "parcialmente_faturada"
-        await db.plan_lines.update_one({"id": pl["id"]}, {"$set": {"invoiced_amount": round(new_amt, 2), "status": status}})
-
+    try:
+        async with mongo_client.start_session() as session:
+            invoice = await session.with_transaction(create)
+    except OperationFailure as exc:
+        if exc.code in (20, 303):
+            raise HTTPException(503, "A emissão de faturas requer um MongoDB configurado para transações") from exc
+        raise
     await recalc_order_status(order_id)
-    invoice.pop("_id", None)
     return invoice
-
 
 @router.patch("/invoices/{iid}/vab")
 async def correct_invoice_vab(iid: str, payload: dict, user: dict = Depends(require_roles("admin"))):
@@ -482,29 +533,41 @@ async def cancel_invoice(iid: str, payload: dict, user: dict = Depends(require_r
     reason = (payload or {}).get("reason", "").strip()
     if not reason:
         raise HTTPException(400, "Motivo de anulação obrigatório")
-    inv = await db.invoices.find_one({"id": iid}, {"_id": 0})
-    order = await get_order_or_404(inv["order_id"]) if inv else None
-    if order and order.get("status") == "cancelada":
-        raise HTTPException(400, "Encomenda anulada: a fatura nao pode ser alterada")
-    if not inv:
-        raise HTTPException(404, "Fatura não encontrada")
-    if inv["status"] == "anulada":
-        raise HTTPException(400, "Fatura ja anulada")
-    active_payment = await db.payments.find_one({"invoice_id": iid, "status": {"$ne": "anulado"}}, {"_id": 0, "id": 1})
-    if active_payment:
-        raise HTTPException(400, "Anule primeiro os recebimentos associados a esta fatura")
-        raise HTTPException(400, "Já anulada")
-    for il in inv["lines"]:
-        pl = await db.plan_lines.find_one({"id": il["plan_line_id"]})
-        if pl:
-            new_amt = max(0, pl.get("invoiced_amount", 0) - il["amount"])
-            status = "planeada" if new_amt <= TOLERANCE else "parcialmente_faturada"
-            await db.plan_lines.update_one({"id": pl["id"]}, {"$set": {"invoiced_amount": round(new_amt, 2), "status": status}})
-    await db.invoices.update_one({"id": iid}, {"$set": {"status": "anulada", "cancel_reason": reason}})
-    await audit_log("cancel", "invoice", iid, {"status": inv.get("status")}, {"status": "anulada"}, user, reason)
-    await recalc_order_status(inv["order_id"])
-    return {"ok": True}
 
+    async def cancel(session):
+        inv = await db.invoices.find_one({"id": iid}, {"_id": 0}, session=session)
+        if not inv:
+            raise HTTPException(404, "Fatura não encontrada")
+        order = await db.orders.find_one({"id": inv["order_id"]}, {"_id": 0}, session=session)
+        if not order:
+            raise HTTPException(404, "Encomenda não encontrada")
+        if order.get("status") == "cancelada":
+            raise HTTPException(400, "Encomenda anulada: a fatura nao pode ser alterada")
+        if inv["status"] == "anulada":
+            raise HTTPException(400, "Fatura ja anulada")
+        active_payment = await db.payments.find_one({"invoice_id": iid, "status": {"$ne": "anulado"}}, {"_id": 0, "id": 1}, session=session)
+        if active_payment:
+            raise HTTPException(400, "Anule primeiro os recebimentos associados a esta fatura")
+        await _advance_plan_version(order, payload, session)
+        for il in inv["lines"]:
+            pl = await db.plan_lines.find_one({"id": il["plan_line_id"]}, session=session)
+            if pl:
+                new_amt = max(0, _reschedule_cents(pl.get("invoiced_amount") or 0) - _reschedule_cents(il["amount"]))
+                status = "planeada" if new_amt == 0 else "parcialmente_faturada"
+                await db.plan_lines.update_one({"id": pl["id"]}, {"$set": {"invoiced_amount": new_amt / 100, "status": status}}, session=session)
+        await db.invoices.update_one({"id": iid}, {"$set": {"status": "anulada", "cancel_reason": reason}}, session=session)
+        await audit_log("cancel", "invoice", iid, {"status": inv.get("status")}, {"status": "anulada"}, user, reason, session=session)
+        return inv["order_id"]
+
+    try:
+        async with mongo_client.start_session() as session:
+            order_id = await session.with_transaction(cancel)
+    except OperationFailure as exc:
+        if exc.code in (20, 303):
+            raise HTTPException(503, "A anulação de faturas requer um MongoDB configurado para transações") from exc
+        raise
+    await recalc_order_status(order_id)
+    return {"ok": True}
 
 # ------------- Payments -------------
 @router.get("/payments")

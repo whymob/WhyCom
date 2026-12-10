@@ -40,9 +40,16 @@ async def ensure_search_indexes() -> None:
         name="commercial_notes_timeline",
     ))
     for collection_name in ("leads", "opportunities", "proposals"):
+        existing_keys = {
+            tuple(index.get("key", []))
+            for index in (await db[collection_name].index_information()).values()
+        }
         for field in ("next_follow_up_date", "clarification_requested"):
+            keys = [("owner_id", 1), ("status", 1), (field, 1)]
+            if tuple(keys) in existing_keys:
+                continue
             operations.append(db[collection_name].create_index(
-                [("owner_id", 1), ("status", 1), (field, 1)],
+                keys,
                 name=f"commercial_{field}",
             ))
     await asyncio.gather(*operations)

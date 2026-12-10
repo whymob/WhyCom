@@ -4,12 +4,13 @@ services:
   mongo-workspace:
     image: mongo:7
     container_name: whymob-workspace-mongo
+    command: ["mongod", "--replSet", "whycom-workspace-rs", "--bind_ip_all"]
     ports:
       - "27018:27017"
     volumes:
       - mongo_workspace_data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { if (rs.status().myState === 1) quit(0); } catch (e) { if (e.codeName === 'NotYetInitialized') rs.initiate({_id: 'whycom-workspace-rs', members: [{_id: 0, host: 'mongo-workspace:27017'}]}); } quit(1)"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -22,7 +23,7 @@ services:
     env_file:
       - ./backend/.env.workspace
     environment:
-      MONGO_URL: mongodb://mongo-workspace:27017
+      MONGO_URL: mongodb://mongo-workspace:27017/?replicaSet=whycom-workspace-rs
       DB_NAME: whycom_workspace_dev
       ALLOW_PROPOSAL_ATTACHMENT_AFTER_ORDER: "true"
       WORKSPACE_DEMO_DATA: "false"

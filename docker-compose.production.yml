@@ -26,7 +26,8 @@ services:
     environment:
       ALLOW_PROPOSAL_ATTACHMENT_AFTER_ORDER: "true"
     depends_on:
-      - mongo
+      mongo:
+        condition: service_healthy
 
   frontend:
     environment:
@@ -40,12 +41,19 @@ services:
   mongo:
     image: mongo:7
     container_name: whymob-mongo
+    command: ["mongod", "--replSet", "whycom-rs", "--bind_ip_all"]
     environment:
       MONGO_INITDB_DATABASE: whymob_prod
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "const h = db.hello(); quit(h.setName === 'whycom-rs' && h.isWritablePrimary ? 0 : 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

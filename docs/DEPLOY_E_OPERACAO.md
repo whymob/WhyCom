@@ -38,6 +38,16 @@ Definir uma base minima de deploy para staging/producao sem reinventar a stack a
 - se a stack correr por compose, usar `backend/.env.production` com `MONGO_URL=mongodb://mongo:27017`;
 - validacao de `/api/health` e paginas chave apos release.
 
+O compose de producao configura o MongoDB como replica set de um no (`whycom-rs`), necessario para as transacoes financeiras. Um so no nao oferece redundancia. A primeira conversao de um banco independente exige janela de manutencao, backup recuperavel e inicializacao manual unica do replica set com o membro `mongo:27017`; nao execute `rs.initiate` novamente num replica set ja inicializado. Nao aplique esta configuracao a um banco existente sem preparar previamente a conversao e a reversao. O healthcheck exige que o no seja primario; ao arrancar pelo Compose, o backend aguarda esse estado.
+
+Depois de configurado e validado, uma atualizacao apenas da aplicacao pode ser feita com os ficheiros Compose habituais, sem recriar o MongoDB:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.production.yml up -d --no-deps --build backend frontend
+```
+
+Antes de atualizar, confirme que o banco esta saudavel, que existe backup adequado e que as imagens anteriores podem ser recuperadas. O backend e o frontend devem ser atualizados em conjunto: as operacoes financeiras da API requerem `plan_version`. A execucao normal usa o volume existente, mas o estado do replica set e a prontidao do backend tambem devem ser verificados apos reinicios do servidor; a politica de reinicio do Docker nao aguarda o healthcheck de dependencias como o Compose.
+
 ## Checklist de pre-deploy
 
 - `frontend` compila com `npm.cmd run build`;

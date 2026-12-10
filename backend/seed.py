@@ -17,13 +17,20 @@ async def seed_startup():
         db.proposals: [("id", True), ("number", True), ("status", False), ("created_at", False), ("updated_at", False), ("client_id", False), ("opportunity_id", False)],
         db.orders: [("id", True), ("number", True), ("status", False), ("order_date", False), ("created_at", False), ("client_id", False), ("proposal_id", False)],
     }.items():
+        existing_indexes = (await collection.index_information()).values()
+        existing_keys = {tuple(index.get("key", [])) for index in existing_indexes}
         for field, unique in fields:
+            if not unique and ((field, 1),) in existing_keys:
+                continue
             await collection.create_index(field, unique=unique)
 
     # Fila diária e quadro comercial: primeiro a carteira/estado e depois o
     # prazo, que são os campos usados simultaneamente nas novas consultas.
     await db.opportunities.create_index([("owner_id", 1), ("status", 1), ("expected_close_date", 1)])
-    await db.proposals.create_index([("owner_id", 1), ("status", 1), ("next_follow_up_date", 1)])
+    proposal_follow_up_keys = [("owner_id", 1), ("status", 1), ("next_follow_up_date", 1)]
+    proposal_index_keys = {tuple(index.get("key", [])) for index in (await db.proposals.index_information()).values()}
+    if tuple(proposal_follow_up_keys) not in proposal_index_keys:
+        await db.proposals.create_index(proposal_follow_up_keys)
     await db.proposals.create_index([("status", 1), ("next_follow_up_date", 1)])
     await db.orders.create_index([("owner_id", 1), ("status", 1), ("created_at", -1)])
 

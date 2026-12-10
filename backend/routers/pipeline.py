@@ -639,6 +639,8 @@ async def update_order(oid: str, payload: dict, user: dict = Depends(get_current
     if current.get("status") == "cancelada":
         raise HTTPException(400, "Encomenda anulada: não pode ser alterada")
     payload.pop("id", None)
+    # A revisão do plano só pode avançar nas transações financeiras.
+    payload.pop("plan_version", None)
     target_status = payload.get("status")
     current_status = current.get("status")
     if target_status and target_status != current_status and target_status in ORDER_BOARD_STATUS_FLOW and current_status in ORDER_BOARD_STATUS_FLOW:

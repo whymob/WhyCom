@@ -35,6 +35,7 @@ export default function OrderDetail() {
   const isAdmin = user?.role === "admin";
   const [order, setOrder] = useState(null);
   const [planLines, setPlanLines] = useState([]);
+  const [planVersion, setPlanVersion] = useState(null);
   const [invoices, setInvoices] = useState([]);
   const [payments, setPayments] = useState([]);
   const [recon, setRecon] = useState(null);
@@ -48,10 +49,14 @@ export default function OrderDetail() {
   const [parcelOpen, setParcelOpen] = useState(false);
   const [rescheduleOpen, setRescheduleOpen] = useState(false);
   const [rescheduleAllocations, setRescheduleAllocations] = useState([]);
+  const [rescheduleReason, setRescheduleReason] = useState("");
+  const [rescheduleVersion, setRescheduleVersion] = useState(null);
+  const [rescheduleSaving, setRescheduleSaving] = useState(false);
   const [payOpen, setPayOpen] = useState(null);
   const [cancelDialog, setCancelDialog] = useState(null);
   const [cancelReason, setCancelReason] = useState("");
   const [planChangeDialog, setPlanChangeDialog] = useState(false);
+  const [singlePlanDialog, setSinglePlanDialog] = useState(false);
   const [planChangeReason, setPlanChangeReason] = useState("");
   const [externalInvoiceDialog, setExternalInvoiceDialog] = useState(null);
   const [vabDialog, setVabDialog] = useState(null);
@@ -85,6 +90,7 @@ export default function OrderDetail() {
 
       setOrder(orderRes);
       setPlanLines(planRes.data.lines);
+      setPlanVersion(planRes.data.plan_version);
       setInvoices(invoiceRes.data);
       setPayments(paymentRes.data);
       setRecon(reconRes.data);
@@ -201,6 +207,7 @@ export default function OrderDetail() {
 
     setOrder(orderRes);
     setPlanLines(planRes.data.lines);
+    setPlanVersion(planRes.data.plan_version);
     setInvoices(invoiceRes.data);
     setPayments(paymentRes.data);
     setRecon(reconRes.data);
@@ -232,10 +239,23 @@ export default function OrderDetail() {
       toast.error("Esta encomenda nao tem valor disponivel para uma nova linha de faturacao");
       return;
     }
-    setPlanLines([
-      ...planLines,
-      { id: `new-${Date.now()}`, type: "mensalidade", description: "", expected_date: "", value: 0, status: "planeada", invoiced_amount: 0 },
+    if (activePlanLines.length === 0) {
+      setSinglePlanDialog(true);
+      return;
+    }
+    insertPlanLine(0);
+  };
+
+  const insertPlanLine = (value) => {
+    if (isCancelled || planEditDisabled) return;
+    const description = activePlanLines.length === 0
+      ? [...new Set(proposalLines.map((line) => String(line.description || (products.find((product) => product.id === line.product_id)?.name ?? "")).trim()).filter(Boolean))].join(" / ")
+      : "";
+    setPlanLines((current) => [
+      ...current,
+      { id: `new-${Date.now()}`, type: "mensalidade", description, expected_date: "", value, status: "planeada", invoiced_amount: 0 },
     ]);
+    setSinglePlanDialog(false);
   };
 
   const shiftMonth = (dateValue, monthsToAdd) => {
@@ -355,38 +375,20 @@ export default function OrderDetail() {
     return [next.getFullYear(), String(next.getMonth() + 1).padStart(2, "0"), "01"].join("-");
   };
 
-  const today = todayInputValue();
-  const reschedulableLines = activePlanLines.filter((line) => {
-    const remaining = (Number(line.value) || 0) - (Number(line.invoiced_amount) || 0);
-    const expectedDate = String(line.expected_date || "").slice(0, 10);
-    const isDue = Boolean(expectedDate) && expectedDate <= today;
-    return remaining > 0.01 && (line.status === "parcialmente_faturada" || isDue);
-  });
-  const futurePlanLines = activePlanLines.filter((line) => {
-    const expectedDate = String(line.expected_date || "").slice(0, 10);
-    return Boolean(expectedDate) && expectedDate > today && line.status !== "cancelada";
-  });
+  const reschedulableLines = activePlanLines.filter((line) =>
+    Math.round(((Number(line.value) || 0) - (Number(line.invoiced_amount) || 0)) * 100) > 0
+  );
+  const targetPlanLines = activePlanLines.filter((line) => (Number(line.invoiced_amount) || 0) === 0);
+  const canTransferBalance = reschedulableLines.some((source) => targetPlanLines.some((target) => target.id !== source.id));
 
   const openRescheduleModal = () => {
-    if (isCancelled || !canRescheduleBalance) return;
-    if (!reschedulableLines.length) {
-      toast.error("Não existem saldos disponíveis para reprogramar");
-      return;
-    }
-    if (!futurePlanLines.length) {
-      toast.error("Não existem linhas futuras planeadas para receber o saldo");
-      return;
-    }
-    setRescheduleAllocations(reschedulableLines.map((line) => ({
-      source_line_id: line.id,
-      target_line_id: futurePlanLines[0]?.id || "",
-      value: ((Number(line.value) || 0) - (Number(line.invoiced_amount) || 0)).toFixed(2),
-    })));
+    if (isCancelled || !canRescheduleBalance || !canTransferBalance) return;
+    const source = reschedulableLines.find((line) => targetPlanLines.some((target) => target.id !== line.id));
+    const target = targetPlanLines.find((line) => line.id !== source.id);
+    setRescheduleAllocations([{ source_line_id: source.id, target_line_id: target.id, value: "" }]);
+    setRescheduleReason("");
+    setRescheduleVersion(planVersion);
     setRescheduleOpen(true);
-  };
-
-  const addRescheduleAllocation = () => {
-    setRescheduleAllocations([...rescheduleAllocations, { source_line_id: reschedulableLines[0]?.id || "", target_line_id: futurePlanLines[0]?.id || "", value: "0.00" }]);
   };
 
   const updateRescheduleAllocation = (index, patch) => {
@@ -394,30 +396,37 @@ export default function OrderDetail() {
   };
 
   const submitReschedule = async () => {
-    const totals = {};
-    rescheduleAllocations.forEach((row) => {
-      totals[row.source_line_id] = (totals[row.source_line_id] || 0) + (Number(row.value) || 0);
-    });
-    const invalid = reschedulableLines.find((line) => Math.abs(totals[line.id] - ((Number(line.value) || 0) - (Number(line.invoiced_amount) || 0))) > 0.01);
-    if (invalid) {
-      const remaining = (Number(invalid.value) || 0) - (Number(invalid.invoiced_amount) || 0);
-      toast.error(`Distribua exatamente ${eur(remaining)} da linha selecionada`);
+    const row = rescheduleAllocations[0];
+    const value = Number(row?.value);
+    const source = reschedulableLines.find((line) => line.id === row?.source_line_id);
+    const target = targetPlanLines.find((line) => line.id === row?.target_line_id);
+    const cents = Math.round(value * 100);
+    const remaining = source ? Math.round(((Number(source.value) || 0) - (Number(source.invoiced_amount) || 0)) * 100) : 0;
+    if (!source || !target || source.id === target.id || !Number.isFinite(value) || value <= 0 ||
+        Math.abs(value * 100 - cents) > 0.000001 || cents > remaining) {
+      toast.error("Selecione linhas diferentes e um valor válido até ao saldo disponível");
       return;
     }
+    if (!rescheduleReason.trim()) {
+      toast.error("Indique o motivo da reprogramação");
+      return;
+    }
+    setRescheduleSaving(true);
     try {
       const { data } = await api.post(`/orders/${id}/plan/reschedule`, {
-        allocations: rescheduleAllocations.map((row) => ({ ...row, value: Number(row.value) || 0 })),
-        reason: "Reprogramação de saldo por faturar",
+        allocations: [{ ...row, value }], reason: rescheduleReason.trim(), plan_version: rescheduleVersion,
       });
       setPlanLines(data.lines);
+      setPlanVersion(data.plan_version);
       setRescheduleOpen(false);
       toast.success("Saldo reprogramado");
       reload();
     } catch (e) {
       toast.error(formatApiErrorDetail(e.response?.data?.detail));
+    } finally {
+      setRescheduleSaving(false);
     }
   };
-
   const removePlanLine = (index) => {
     if (isCancelled) return;
     const line = planLines[index];
@@ -442,8 +451,9 @@ export default function OrderDetail() {
         expected_date: line.expected_date || null,
         value: Number(line.value) || 0,
       }));
-      const { data } = await api.put(`/orders/${id}/plan`, { lines: clean, change_reason: changeReason });
+      const { data } = await api.put(`/orders/${id}/plan`, { lines: clean, change_reason: changeReason, plan_version: planVersion });
       setPlanLines(data.lines);
+      setPlanVersion(data.plan_version);
       toast.success("Plano guardado");
       reload();
     } catch (e) {
@@ -613,7 +623,7 @@ export default function OrderDetail() {
         remaining: line.value - (line.invoiced_amount || 0),
         _selected: false,
       }));
-    setInvForm({ lines: seed, vat_pct: 23, issued_at: issuedAt, external_invoice_number: "" });
+    setInvForm({ lines: seed, vat_pct: 23, issued_at: issuedAt, external_invoice_number: "", plan_version: planVersion });
     setInvOpen(true);
   };
 
@@ -640,6 +650,7 @@ export default function OrderDetail() {
 
       await api.post("/invoices", {
         order_id: id,
+        plan_version: invForm.plan_version,
         lines,
         vat_pct: invForm.vat_pct,
         issued_at: invForm.issued_at,
@@ -725,7 +736,7 @@ export default function OrderDetail() {
     if (!reason) return;
 
     try {
-      await api.post(`/invoices/${invoiceId}/cancel`, { reason });
+      await api.post(`/invoices/${invoiceId}/cancel`, { reason, plan_version: planVersion });
       toast.success("Fatura anulada");
       reload();
     } catch (e) {
@@ -759,9 +770,9 @@ export default function OrderDetail() {
     }
   };
 
-  const cancelInvoice = async (invoiceId, reason) => {
+  const cancelInvoice = async (invoiceId, reason, version) => {
     try {
-      await api.post(`/invoices/${invoiceId}/cancel`, { reason });
+      await api.post(`/invoices/${invoiceId}/cancel`, { reason, plan_version: version });
       toast.success("Fatura anulada");
       reload();
     } catch (e) {
@@ -796,7 +807,7 @@ export default function OrderDetail() {
       order: { title: "Anular encomenda", description: "A encomenda será encerrada e poderá ser necessário reabrir a proposta." },
     };
     setCancelReason("");
-    setCancelDialog({ type, id: targetId, ...details[type] });
+    setCancelDialog({ type, id: targetId, planVersion, ...details[type] });
   };
 
   const confirmCancellation = async () => {
@@ -804,9 +815,9 @@ export default function OrderDetail() {
       toast.error("Indique o motivo da anulação");
       return;
     }
-    const { type, id: targetId } = cancelDialog;
+    const { type, id: targetId, planVersion: cancellationVersion } = cancelDialog;
     setCancelDialog(null);
-    if (type === "invoice") await cancelInvoice(targetId, cancelReason.trim());
+    if (type === "invoice") await cancelInvoice(targetId, cancelReason.trim(), cancellationVersion);
     if (type === "payment") await cancelPayment(targetId, cancelReason.trim());
     if (type === "order") await cancelOrder(cancelReason.trim());
     setCancelReason("");
@@ -920,7 +931,7 @@ export default function OrderDetail() {
             </div>
             <div className="flex gap-2">
               <Button size="sm" onClick={openParcelModal} disabled={planEditDisabled} data-testid="plan-split-btn" className="rounded-none border border-neutral-300 bg-white text-neutral-900 hover:bg-neutral-100"><Plus size={14} className="mr-1" /> Plano faseado</Button>
-              <Button size="sm" onClick={openRescheduleModal} disabled={!canRescheduleBalance || reschedulableLines.length === 0 || futurePlanLines.length === 0} data-testid="plan-reschedule-btn" className="rounded-none border border-[#B45309] bg-white text-[#B45309] hover:bg-[#FFF7ED]">Reprogramar saldo</Button>
+              <Button size="sm" onClick={openRescheduleModal} disabled={!canRescheduleBalance || !canTransferBalance} data-testid="plan-reschedule-btn" className="rounded-none border border-[#B45309] bg-white text-[#B45309] hover:bg-[#FFF7ED]">Reprogramar saldo</Button>
               <Button size="sm" onClick={addPlanLine} disabled={planEditDisabled || totalRemainingToPlan <= 0.01} data-testid="plan-add-line" className="rounded-none bg-neutral-900 text-white hover:bg-neutral-700"><Plus size={14} className="mr-1" /> Nova linha</Button>
               <Button size="sm" onClick={requestSavePlan} disabled={planEditDisabled} data-testid="plan-save-btn" className="rounded-none bg-[#002FA7] hover:bg-[#002277] text-white">Guardar plano</Button>
             </div>
@@ -944,7 +955,7 @@ export default function OrderDetail() {
                 </Select>
                 <Input value={line.description || ""} disabled={planEditDisabled || (line.invoiced_amount || 0) > 0} onChange={(e) => updatePlanLine(index, { description: e.target.value })} className="col-span-3 rounded-none h-8 text-xs" />
                 <Input type="date" value={(line.expected_date || "").slice(0, 10)} disabled={planEditDisabled || (line.invoiced_amount || 0) > 0} onChange={(e) => updatePlanLine(index, { expected_date: e.target.value })} className="col-span-2 rounded-none h-8 text-xs font-mono" />
-                <Input type="number" value={line.value} disabled={planEditDisabled || (Number(line.invoiced_amount) || 0) >= (Number(line.value) || 0)} min={line.invoiced_amount || 0} onChange={(e) => updatePlanLine(index, { value: e.target.value })} className="col-span-2 rounded-none h-8 text-right font-mono" data-testid={`plan-value-${index}`} />
+                <Input type="number" value={line.value} disabled={planEditDisabled || ((Number(line.invoiced_amount) || 0) > 0 && (Number(line.invoiced_amount) || 0) >= (Number(line.value) || 0))} min={line.invoiced_amount || 0} onChange={(e) => updatePlanLine(index, { value: e.target.value })} className="col-span-2 rounded-none h-8 text-right font-mono" data-testid={`plan-value-${index}`} />
                 <div className="col-span-1 text-right font-mono text-xs">{eur(line.invoiced_amount || 0)}</div>
                 <div className="col-span-1"><Badge className={`${PLAN_STATUS_STYLE[line.status] || ""} rounded-none font-normal text-[10px]`}>{line.status}</Badge></div>
                 <div className="col-span-1 text-right">
@@ -1169,6 +1180,17 @@ export default function OrderDetail() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={singlePlanDialog} onOpenChange={setSinglePlanDialog}>
+        <DialogContent className="max-w-md rounded-none">
+          <DialogHeader><DialogTitle className="font-display">Usar o valor total da encomenda?</DialogTitle></DialogHeader>
+          <p className="text-sm text-neutral-700">Deseja preencher esta linha com o valor disponível de <strong>{eur(totalRemainingToPlan)}</strong>? Pode alterar o valor antes de guardar o plano.</p>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => insertPlanLine(0)}>Não, inserir manualmente</Button>
+            <Button type="button" onClick={() => insertPlanLine(totalRemainingToPlan)} className="bg-[#002FA7] text-white hover:bg-[#002277]">Sim, usar valor total</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={planChangeDialog} onOpenChange={setPlanChangeDialog}>
         <DialogContent className="max-w-md rounded-none">
           <DialogHeader><DialogTitle className="font-display">Alterar plano com faturação ativa</DialogTitle></DialogHeader>
@@ -1193,37 +1215,36 @@ export default function OrderDetail() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={rescheduleOpen} onOpenChange={setRescheduleOpen}>
-        <DialogContent className="flex max-h-[90vh] max-w-4xl flex-col overflow-hidden rounded-none">
-          <DialogHeader className="shrink-0"><DialogTitle className="font-display">Reprogramar saldo por faturar</DialogTitle></DialogHeader>
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
-            <p className="text-sm text-neutral-600">Distribua cada saldo pelas linhas de meses futuros já planeadas. Nenhuma linha nova será criada e o total do plano não será alterado.</p>
-            <div className="border border-neutral-200">
-              <div className="grid grid-cols-12 gap-2 border-b border-neutral-200 px-3 py-2 text-[10px] uppercase tracking-widest text-neutral-500">
-                <div className="col-span-6">Linha / saldo</div><div className="col-span-3">Mês futuro</div><div className="col-span-3 text-right">Valor</div>
+      <Dialog open={rescheduleOpen} onOpenChange={(open) => { if (!rescheduleSaving) setRescheduleOpen(open); }}>
+        <DialogContent className="max-w-2xl rounded-none">
+          <DialogHeader><DialogTitle className="font-display">Reprogramar saldo por faturar</DialogTitle></DialogHeader>
+          <p className="text-sm text-neutral-600">Transfira parte ou todo o saldo entre linhas do plano. O total da encomenda mantém-se.</p>
+          {rescheduleAllocations.map((row, index) => {
+            const source = reschedulableLines.find((line) => line.id === row.source_line_id);
+            const target = targetPlanLines.find((line) => line.id === row.target_line_id);
+            const amount = Number(row.value) || 0;
+            const label = (line) => `${(line.expected_date || "").slice(0, 10)} · ${line.description || line.type} · ${eur(line.value)}`;
+            return <div key={index} className="space-y-3">
+              <div><Label>Origem</Label>
+                <Select value={row.source_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { source_line_id: value, target_line_id: row.target_line_id === value ? (targetPlanLines.find((line) => line.id !== value)?.id || "") : row.target_line_id })}>
+                  <SelectTrigger className="rounded-none"><SelectValue /></SelectTrigger>
+                  <SelectContent>{reschedulableLines.map((line) => <SelectItem key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
+                </Select>
               </div>
-              {rescheduleAllocations.map((row, index) => {
-                const source = reschedulableLines.find((line) => line.id === row.source_line_id);
-                const target = futurePlanLines.find((line) => line.id === row.target_line_id);
-                return <div key={`${row.source_line_id}-${index}`} className="grid grid-cols-12 items-center gap-2 border-b border-neutral-100 px-3 py-2">
-                  <Select value={row.source_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { source_line_id: value })}>
-                    <SelectTrigger className="col-span-6 h-8 rounded-none text-xs"><SelectValue placeholder="Selecionar linha" /></SelectTrigger>
-                    <SelectContent>{reschedulableLines.map((line) => <SelectItem key={line.id} value={line.id}>{line.description || line.type} · saldo {eur((Number(line.value) || 0) - (Number(line.invoiced_amount) || 0))}</SelectItem>)}</SelectContent>
-                  </Select>
-                  <Select value={row.target_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { target_line_id: value })}>
-                    <SelectTrigger className="col-span-3 h-8 rounded-none text-xs"><SelectValue placeholder="Mês futuro" /></SelectTrigger>
-                    <SelectContent>{futurePlanLines.map((line) => <SelectItem key={line.id} value={line.id}>{(line.expected_date || "").slice(0, 10)} · {line.description || line.type} · {eur(line.value)}</SelectItem>)}</SelectContent>
-                  </Select>
-                  <Input type="number" min="0.01" step="0.01" value={row.value} onChange={(e) => updateRescheduleAllocation(index, { value: e.target.value })} className="col-span-3 h-8 rounded-none text-right font-mono text-xs" />
-                  {source && <div className="col-span-12 text-[10px] text-neutral-500">Saldo: {eur((Number(source.value) || 0) - (Number(source.invoiced_amount) || 0))}{target ? ` · Destino atual: ${eur(target.value)}` : ""}</div>}
-                </div>;
-              })}
-            </div>
-            <Button type="button" size="sm" variant="outline" onClick={addRescheduleAllocation} className="rounded-none"><Plus size={14} className="mr-1" /> Adicionar mês</Button>
-          </div>
-          <DialogFooter className="shrink-0">
-            <Button type="button" variant="outline" onClick={() => setRescheduleOpen(false)} className="rounded-none">Cancelar</Button>
-            <Button type="button" onClick={submitReschedule} className="rounded-none bg-[#002FA7] text-white hover:bg-[#002277]">Reprogramar saldo</Button>
+              <div><Label>Destino sem fatura</Label>
+                <Select value={row.target_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { target_line_id: value })}>
+                  <SelectTrigger className="rounded-none"><SelectValue /></SelectTrigger>
+                  <SelectContent>{targetPlanLines.filter((line) => line.id !== row.source_line_id).map((line) => <SelectItem key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div><Label>Valor a transferir (€)</Label><Input type="number" min="0.01" step="0.01" value={row.value} onChange={(e) => updateRescheduleAllocation(index, { value: e.target.value })} className="rounded-none" /></div>
+              {source && <p className="text-xs text-neutral-600">Saldo disponível: {eur((Number(source.value) || 0) - (Number(source.invoiced_amount) || 0))} · Origem após transferência: {eur((Number(source.value) || 0) - amount)}{target && target.id !== source.id ? ` · Destino após transferência: ${eur((Number(target.value) || 0) + amount)}` : ""}</p>}
+            </div>;
+          })}
+          <div><Label>Motivo</Label><Textarea value={rescheduleReason} onChange={(e) => setRescheduleReason(e.target.value)} className="rounded-none" /></div>
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={rescheduleSaving} onClick={() => setRescheduleOpen(false)}>Cancelar</Button>
+            <Button type="button" disabled={rescheduleSaving} onClick={submitReschedule} className="bg-[#002FA7] text-white">{rescheduleSaving ? "A guardar…" : "Reprogramar saldo"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
