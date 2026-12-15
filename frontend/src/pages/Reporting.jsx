@@ -737,7 +737,7 @@ export default function Reporting() {
                       { key: "description", label: "Descrição", w: "260px", wrap: true },
                       { key: "value", label: "Valor", w: "125px", align: "right", noWrap: true, render: (row) => eur(row.value) },
                       { key: "vab", label: "VAB", w: "125px", align: "right", noWrap: true, render: (row) => eur(row.vab) },
-                      { key: "probability", label: "Prob.", w: "70px", align: "right", noWrap: true, render: (row) => `${row.probability}%` },
+                      { key: "probability", label: "Prob.", w: "70px", align: "right", noWrap: true, render: (row) => row.probability == null ? "" : `${row.probability}%` },
                       { key: "status", label: "Estado", w: "110px", noWrap: true },
                       { key: "followUp", label: "Data prevista de fecho", w: "155px", mono: true, noWrap: true, render: (row) => dateShort(row.followUp) },
                     ]}

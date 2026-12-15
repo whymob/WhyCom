@@ -8,10 +8,11 @@ import math
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from typing import List, Optional
+from pymongo.errors import OperationFailure
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 
-from deps import db, get_current_user, require_roles, now_iso, new_id, logger
+from deps import db, mongo_client, get_current_user, require_roles, now_iso, new_id, logger
 from models import Lead, Opportunity, Proposal, ProposalLine, Order, NewProposalFromOpportunity, compute_proposal_totals
 from helpers import audit_log, notify_proposal_won, invoice_line_vab
 
@@ -436,6 +437,8 @@ async def update_proposal(pid: str, payload: dict, user: dict = Depends(get_curr
         raise HTTPException(400, "Proposta substituída: os dados não podem ser alterados")
     if current.get("converted_order_id") and ("lines" in payload or "status" in payload):
         raise HTTPException(400, "Proposta convertida em encomenda: itens e estado não podem ser alterados")
+    if current.get("converted_order_id") and "total_vab" in payload:
+        raise HTTPException(400, "Altere o VAB através da encomenda")
 
     payload.pop("id", None)
     if "expected_close_date" in payload:
@@ -639,6 +642,8 @@ async def update_order(oid: str, payload: dict, user: dict = Depends(get_current
     if current.get("status") == "cancelada":
         raise HTTPException(400, "Encomenda anulada: não pode ser alterada")
     payload.pop("id", None)
+    if "total_vab" in payload:
+        raise HTTPException(400, "Use a operação de alteração de VAB com justificação")
     # A revisão do plano só pode avançar nas transações financeiras.
     payload.pop("plan_version", None)
     target_status = payload.get("status")
@@ -664,6 +669,66 @@ async def update_order(oid: str, payload: dict, user: dict = Depends(get_current
     elif target_status and target_status != current_status:
         await audit_log("status_change", "order", oid, {"status": current_status}, {"status": target_status}, user, payload.get("status_change_reason", ""))
     return doc
+
+
+@router.patch("/orders/{oid}/vab")
+async def update_order_vab(oid: str, payload: dict, user: dict = Depends(require_roles("comercial"))):
+    reason = str(payload.get("reason") or "").strip()
+    values = payload.get("lines")
+    if not reason:
+        raise HTTPException(400, "Indique a justificação da alteração do VAB")
+    if not isinstance(values, list):
+        raise HTTPException(400, "Indique o VAB de cada linha")
+
+    async def change(session):
+        order = await db.orders.find_one({"id": oid}, {"_id": 0}, session=session)
+        if not order:
+            raise HTTPException(404, "Encomenda não encontrada")
+        if order.get("status") == "cancelada":
+            raise HTTPException(400, "Encomenda anulada: o VAB não pode ser alterado")
+        if await db.invoices.find_one({"order_id": oid, "status": {"$ne": "anulada"}}, {"_id": 0, "id": 1}, session=session) or await db.payments.find_one({"order_id": oid, "status": {"$ne": "anulado"}}, {"_id": 0, "id": 1}, session=session):
+            raise HTTPException(400, "Anule primeiro os recebimentos e as faturas da encomenda")
+        proposal = await db.proposals.find_one({"id": order.get("proposal_id")}, {"_id": 0}, session=session)
+        if not proposal or proposal.get("opportunity_id") != order.get("opportunity_id"):
+            raise HTTPException(400, "Proposta ou oportunidade associada inválida")
+        opportunity = await db.opportunities.find_one({"id": proposal.get("opportunity_id")}, {"_id": 0}, session=session)
+        if not opportunity:
+            raise HTTPException(400, "Oportunidade associada não encontrada")
+        lines = proposal.get("lines") or []
+        if not lines or len(lines) != len(values):
+            raise HTTPException(400, "Indique o VAB de todas as linhas da proposta")
+        updated = []
+        for line, value in zip(lines, values):
+            try:
+                vab = float(value)
+                model = ProposalLine(**line)
+                if isinstance(value, bool) or not math.isfinite(vab) or round(vab, 2) != vab or model.quantity <= 0:
+                    raise ValueError()
+                cost = (model.net - vab) / model.quantity
+                if not math.isfinite(cost):
+                    raise ValueError()
+            except (TypeError, ValueError, OverflowError):
+                raise HTTPException(400, "VAB inválido ou quantidade da linha não positiva")
+            updated.append({**line, "unit_cost": cost})
+        total = compute_proposal_totals([ProposalLine(**line) for line in updated])[3]
+        if updated == lines and order.get("total_vab") == total and opportunity.get("estimated_vab") == total:
+            raise HTTPException(400, "Nenhum VAB foi alterado")
+        timestamp = now_iso()
+        await db.orders.update_one({"id": oid}, {"$set": {"total_vab": total}}, session=session)
+        await db.proposals.update_one({"id": proposal["id"]}, {"$set": {"lines": updated, "total_vab": total, "updated_at": timestamp}}, session=session)
+        await db.opportunities.update_one({"id": opportunity["id"]}, {"$set": {"estimated_vab": total, "updated_at": timestamp}}, session=session)
+        await audit_log("vab_correction", "order", oid,
+                        {"order_vab": order.get("total_vab"), "proposal_vab": proposal.get("total_vab"), "opportunity_vab": opportunity.get("estimated_vab"), "lines": lines},
+                        {"order_vab": total, "proposal_vab": total, "opportunity_vab": total, "lines": updated}, user, reason, session=session)
+        return {"total_vab": total}
+
+    try:
+        async with mongo_client.start_session() as session:
+            return await session.with_transaction(change)
+    except OperationFailure as exc:
+        if exc.code in (20, 303):
+            raise HTTPException(503, "A alteração do VAB requer MongoDB configurado para transações") from exc
+        raise
 
 
 @router.post("/proposals/{pid}/attachment", response_model=Proposal)

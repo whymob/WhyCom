@@ -60,6 +60,8 @@ export default function OrderDetail() {
   const [planChangeReason, setPlanChangeReason] = useState("");
   const [externalInvoiceDialog, setExternalInvoiceDialog] = useState(null);
   const [vabDialog, setVabDialog] = useState(null);
+  const [orderVabDialog, setOrderVabDialog] = useState(null);
+  const [orderVabSaving, setOrderVabSaving] = useState(false);
   const [payForm, setPayForm] = useState({ amount: 0, method: "transferencia", reference: "", paid_at: todayInputValue() });
   const [invForm, setInvForm] = useState({ lines: [], vat_pct: 23, issued_at: "", external_invoice_number: "" });
   const [parcelForm, setParcelForm] = useState({
@@ -230,6 +232,32 @@ export default function OrderDetail() {
       setProposal(null);
       setOpportunity(null);
       setProposalLines([]);
+    }
+  };
+
+  const openOrderVab = () => {
+    setOrderVabDialog({ reason: "", lines: proposalLines.map((line) => {
+      const quantity = Number(line.quantity) || 0;
+      const net = Math.round(quantity * (Number(line.unit_price) || 0) * (1 - (Number(line.discount_pct) || 0) / 100) * 100) / 100;
+      return (Math.round((net - (Number(line.unit_cost) || 0) * quantity) * 100) / 100).toFixed(2);
+    }) });
+  };
+
+  const saveOrderVab = async () => {
+    if (!orderVabDialog.reason.trim() || orderVabDialog.lines.some((value) => value === "" || !Number.isFinite(Number(value)))) {
+      toast.error("Indique o VAB de todas as linhas e a justificação");
+      return;
+    }
+    setOrderVabSaving(true);
+    try {
+      await api.patch(`/orders/${id}/vab`, { lines: orderVabDialog.lines.map(Number), reason: orderVabDialog.reason.trim() });
+      await reload();
+      setOrderVabDialog(null);
+      toast.success("VAB atualizado na encomenda, proposta e oportunidade");
+    } catch (error) {
+      toast.error(formatApiErrorDetail(error.response?.data?.detail) || "Não foi possível alterar o VAB");
+    } finally {
+      setOrderVabSaving(false);
     }
   };
 
@@ -889,7 +917,10 @@ export default function OrderDetail() {
         </section>
 
         <section>
-          <div className="text-[11px] uppercase tracking-[0.2em] text-neutral-500 mb-3">Composição Comercial</div>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] uppercase tracking-[0.2em] text-neutral-500">Composição Comercial</div>
+            {["admin", "comercial"].includes(user?.role) && !isCancelled && <Button variant="outline" disabled={!proposalLines.length || invoices.some((invoice) => invoice.status !== "anulada") || payments.some((payment) => payment.status !== "anulado")} title="Anule os recebimentos e as faturas antes de alterar o VAB" onClick={openOrderVab}>Alterar VAB</Button>}
+          </div>
           <div className="wc-list-panel">
             <div className="grid grid-cols-12 gap-2 text-[10px] uppercase tracking-widest text-neutral-500 border-b border-neutral-200 px-3 py-2">
               <div className="col-span-4">Produto/Serviço</div>
@@ -1215,8 +1246,21 @@ export default function OrderDetail() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!orderVabDialog} onOpenChange={(open) => { if (!open && !orderVabSaving) setOrderVabDialog(null); }}>
+        <DialogContent className="max-h-[90vh] w-[calc(100%-2rem)] max-w-2xl grid-cols-[minmax(0,1fr)] overflow-y-auto">
+          <DialogHeader><DialogTitle>Alterar VAB da encomenda</DialogTitle></DialogHeader>
+          <p className="text-sm text-neutral-600">Indique o VAB de cada linha. A proposta e a oportunidade serão atualizadas.</p>
+          {orderVabDialog && proposalLines.map((line, index) => <div key={index} className="space-y-1">
+            <Label htmlFor={`order-vab-${index}`}>{line.description || productName(line.product_id)} · VAB (€)</Label>
+            <Input id={`order-vab-${index}`} type="number" step="0.01" value={orderVabDialog.lines[index]} onChange={(event) => setOrderVabDialog((current) => ({ ...current, lines: current.lines.map((value, i) => i === index ? event.target.value : value) }))} />
+          </div>)}
+          <div><Label htmlFor="order-vab-reason">Justificação</Label><Textarea id="order-vab-reason" value={orderVabDialog?.reason || ""} onChange={(event) => setOrderVabDialog((current) => ({ ...current, reason: event.target.value }))} /></div>
+          <DialogFooter><Button variant="outline" disabled={orderVabSaving} onClick={() => setOrderVabDialog(null)}>Cancelar</Button><Button disabled={orderVabSaving} onClick={saveOrderVab}>{orderVabSaving ? "A guardar…" : "Guardar VAB"}</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={rescheduleOpen} onOpenChange={(open) => { if (!rescheduleSaving) setRescheduleOpen(open); }}>
-        <DialogContent className="max-w-2xl rounded-none">
+        <DialogContent className="max-h-[90vh] w-[calc(100%-2rem)] max-w-2xl grid-cols-[minmax(0,1fr)] overflow-y-auto rounded-none">
           <DialogHeader><DialogTitle className="font-display">Reprogramar saldo por faturar</DialogTitle></DialogHeader>
           <p className="text-sm text-neutral-600">Transfira parte ou todo o saldo entre linhas do plano. O total da encomenda mantém-se.</p>
           {rescheduleAllocations.map((row, index) => {
@@ -1227,14 +1271,14 @@ export default function OrderDetail() {
             return <div key={index} className="space-y-3">
               <div><Label>Origem</Label>
                 <Select value={row.source_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { source_line_id: value, target_line_id: row.target_line_id === value ? (targetPlanLines.find((line) => line.id !== value)?.id || "") : row.target_line_id })}>
-                  <SelectTrigger className="rounded-none"><SelectValue /></SelectTrigger>
-                  <SelectContent>{reschedulableLines.map((line) => <SelectItem key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
+                  <SelectTrigger className="min-w-0 rounded-none [&>span]:truncate [&>svg]:shrink-0"><SelectValue /></SelectTrigger>
+                  <SelectContent className="w-[var(--radix-select-trigger-width)]">{reschedulableLines.map((line) => <SelectItem className="break-words [overflow-wrap:anywhere]" key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div><Label>Destino sem fatura</Label>
                 <Select value={row.target_line_id} onValueChange={(value) => updateRescheduleAllocation(index, { target_line_id: value })}>
-                  <SelectTrigger className="rounded-none"><SelectValue /></SelectTrigger>
-                  <SelectContent>{targetPlanLines.filter((line) => line.id !== row.source_line_id).map((line) => <SelectItem key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
+                  <SelectTrigger className="min-w-0 rounded-none [&>span]:truncate [&>svg]:shrink-0"><SelectValue /></SelectTrigger>
+                  <SelectContent className="w-[var(--radix-select-trigger-width)]">{targetPlanLines.filter((line) => line.id !== row.source_line_id).map((line) => <SelectItem className="break-words [overflow-wrap:anywhere]" key={line.id} value={line.id}>{label(line)}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
               <div><Label>Valor a transferir (€)</Label><Input type="number" min="0.01" step="0.01" value={row.value} onChange={(e) => updateRescheduleAllocation(index, { value: e.target.value })} className="rounded-none" /></div>
